@@ -117,8 +117,8 @@ internal fun InteractiveOperationScreen(run: ScreenControl, frame: Bitmap?, mode
         controls = if (!manual) null else ({
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 BarIconButton(MikaIcons.Back, stringResource(R.string.back), { perform { run.screenBack(w, h) } }, enabled = !busy && !resizing)
-                MikaTextField(text, { text = it }, Modifier.weight(1f).keepsKeyboard().testTag("screen-control-text"),
-                    enabled = !busy, textStyle = MikaType.Body,
+                MikaTextField(text, { text = it }, Modifier.keepsKeyboard().testTag("screen-control-text"),
+                    containerModifier = Modifier.weight(1f), enabled = !busy, textStyle = MikaType.Body,
                     label = { Text(stringResource(R.string.screen_control_text), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MikaType.Hint) },
                     maxLines = 3)
                 TextButton(enabled = !busy && !resizing && text.isNotEmpty(), onClick = {

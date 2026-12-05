@@ -171,7 +171,7 @@ fun McpCustomServerScreen(
                                 MikaTextField(
                                     hname, { v -> headers = headers.toMutableList().also { it[i] = it[i].copy(first = v) } },
                                     label = { Text(stringResource(R.string.mcp_custom_header_name)) },
-                                    singleLine = true, modifier = Modifier.weight(1f),
+                                    singleLine = true, containerModifier = Modifier.weight(1f),
                                 )
                                 TextButton(onClick = { headers = headers.filterIndexed { idx, _ -> idx != i } }) { Text(stringResource(R.string.mcp_servers_delete)) }
                             }

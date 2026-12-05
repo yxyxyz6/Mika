@@ -43,6 +43,7 @@ import com.wangzan101.mika.ui.theme.MikaType
 /**
  * App 内统一的输入框:浅灰底、圆角、不描边;标签在框上方,说明和出错提示在框下方。
  * 参数和顺序照 Material 的 OutlinedTextField,调用方直接换名字即可。
+ * 注意 [modifier] 落在里面的输入框上(testTag、焦点照旧);要在 Row 里按 weight 分宽度,用 containerModifier。
  */
 @Composable
 fun MikaTextField(
@@ -66,12 +67,14 @@ fun MikaTextField(
     singleLine: Boolean = false,
     maxLines: Int = if (singleLine) 1 else Int.MAX_VALUE,
     minLines: Int = 1,
+    /** 给外层（标签 + 输入框 + 说明那一整列）的修饰，比如在 Row 里占剩余宽度的 `Modifier.weight(1f)`；[modifier] 落在输入框本身上。 */
+    containerModifier: Modifier = Modifier,
 ) {
     var tfv by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(TextFieldValue(value)) }
     if (tfv.text != value) tfv = tfv.copy(text = value, selection = androidx.compose.ui.text.TextRange(value.length))
     MikaTextField(tfv, { tfv = it; if (it.text != value) onValueChange(it.text) }, modifier, enabled, readOnly, textStyle, label, placeholder,
         leadingIcon, trailingIcon, prefix, suffix, supportingText, isError, visualTransformation, keyboardOptions, keyboardActions,
-        singleLine, maxLines, minLines)
+        singleLine, maxLines, minLines, containerModifier)
 }
 
 /** 带光标位置的版本(需要自己控制选区时用)。 */
@@ -97,6 +100,8 @@ fun MikaTextField(
     singleLine: Boolean = false,
     maxLines: Int = if (singleLine) 1 else Int.MAX_VALUE,
     minLines: Int = 1,
+    /** 给外层（标签 + 输入框 + 说明那一整列）的修饰，比如在 Row 里占剩余宽度的 `Modifier.weight(1f)`；[modifier] 落在输入框本身上。 */
+    containerModifier: Modifier = Modifier,
 ) {
     val c = MikaTheme.colors
     val reduce = MikaTheme.reduceMotion
@@ -104,7 +109,7 @@ fun MikaTextField(
     val labelColor by animateColorAsState(if (isError) c.bad else c.ink2, MikaMotion.switch(reduce), label = "tf-label")
     val supportColor by animateColorAsState(if (isError) c.bad else c.ink3, MikaMotion.switch(reduce), label = "tf-support")
     val base = MikaType.Body.merge(textStyle).let { it.copy(color = it.color.takeOrElse { c.ink }) }
-    Column(Modifier.alpha(if (enabled) 1f else 0.5f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(containerModifier.alpha(if (enabled) 1f else 0.5f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (label != null) {
             CompositionLocalProvider(LocalContentColor provides labelColor, LocalTextStyle provides MikaType.Label) {
                 Box(Modifier.padding(start = 4.dp)) { label() }
