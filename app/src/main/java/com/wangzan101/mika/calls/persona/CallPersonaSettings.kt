@@ -13,7 +13,8 @@ import java.io.File
  * Mika Dev:通话人设、机主资料与场景模板的存取,文件 files/call-persona.json。
  *
  * 文件格式 v2:`{"v":2,"enabled","scripted","fish_tags","active_id","personas":[{"id","name","who","ex",…}],"owner":[{"k","v","on"}],
- * "templates":[{"id","name","scene","task"}]}`。`templates` 是 v30 加的:没有这一项(v29 及以前写的文件)就装默认 11 个,
+ * "templates":[{"id","name","scene","task","number"?,"contact"?}]}`。`number`/`contact` 是 v31 加的可选项(预存号码和联系人名),
+ * 旧文件没有就是空;v30 读到会忽略、再保存时丢掉。`templates` 是 v30 加的:没有这一项(v29 及以前写的文件)就装默认 11 个,
  * 有这一项哪怕是空数组也照用户的来(全删了就是空的)。旧版读到这一项会忽略、再保存时丢掉。
  * v1(v27/v28 写的)没有 `v` 和卡片 id、在用按下标 `active` 记,还带 `threshold`/`think_model` 两项:
  * 读的时候给卡片补 id(默认三张认名字给回固定 id)、把下标换成 id,那两项不再用、下次保存时丢掉。
@@ -84,10 +85,15 @@ class CallPersonaSettings private constructor(private val file: File) {
 
     fun deleteTemplate(id: String) = update { c -> c.copy(templates = c.templates.filterNot { it.id == id }) }
 
-    /** 恢复默认:预设的 11 个改回原样(删了的放回原位),用户自己新建/复制的留着排在后面。 */
+    /**
+     * 恢复默认:预设的 11 个改回原样(删了的放回原位),用户自己新建/复制的留着排在后面。
+     * v31:给预设模板存过的号码保留(号码是用户的,不是预设内容)。
+     */
     fun restoreDefaultTemplates() = update { c ->
         val defaultIds = SceneTemplate.DEFAULTS.map { it.id }.toSet()
-        c.copy(templates = SceneTemplate.DEFAULTS + c.templates.filterNot { it.id in defaultIds })
+        val saved = c.templates.filter { it.id in defaultIds && it.hasNumber }.associateBy { it.id }
+        val defaults = SceneTemplate.DEFAULTS.map { d -> saved[d.id]?.let { d.copy(number = it.number, contact = it.contact) } ?: d }
+        c.copy(templates = defaults + c.templates.filterNot { it.id in defaultIds })
     }
 
     private fun read(): CallPersonaConfig? {
@@ -113,7 +119,8 @@ class CallPersonaSettings private constructor(private val file: File) {
             (0 until a.length()).map { i ->
                 a.getJSONObject(i).let { t ->
                     SceneTemplate(t.optString("id").ifBlank { SceneTemplate.newId() }, t.optString("name"),
-                        t.optString("scene").ifBlank { PhoneScript.SCENE_GENERAL }, t.optString("task"))
+                        t.optString("scene").ifBlank { PhoneScript.SCENE_GENERAL }, t.optString("task"),
+                        number = t.optString("number").trim(), contact = t.optString("contact").trim())
                 }
             }
         } ?: SceneTemplate.DEFAULTS
@@ -140,7 +147,12 @@ class CallPersonaSettings private constructor(private val file: File) {
             })
             .put("owner", JSONArray().apply { c.owner.forEach { put(JSONObject().put("k", it.key).put("v", it.value).put("on", it.on)) } })
             .put("templates", JSONArray().apply {
-                c.templates.forEach { put(JSONObject().put("id", it.id).put("name", it.name).put("scene", it.scene).put("task", it.task)) }
+                c.templates.forEach { t ->
+                    val o = JSONObject().put("id", t.id).put("name", t.name).put("scene", t.scene).put("task", t.task)
+                    if (t.number.isNotBlank()) o.put("number", t.number)
+                    if (t.number.isNotBlank() && t.contact.isNotBlank()) o.put("contact", t.contact)
+                    put(o)
+                }
             })
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, file.name + ".tmp")

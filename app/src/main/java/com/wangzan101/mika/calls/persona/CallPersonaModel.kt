@@ -50,8 +50,16 @@ data class SceneTemplate(
     val name: String,
     val scene: String,
     val task: String,
+    /**
+     * v31:可选的预存号码(手填或从通讯录选,存规整后的写法,见 CallPolicy.outgoingNumber);空 = 没存。
+     * 套用模板时外拨页号码为空就填进去,已有别的号码时先问。预设模板都不带号码。
+     */
+    val number: String = "",
+    /** 从通讯录选号码时那个联系人的显示名;手填号码时为空。只用来显示。 */
+    val contact: String = "",
 ) {
     val emergency: Boolean get() = scene in PhoneScript.EMERGENCY
+    val hasNumber: Boolean get() = number.isNotBlank()
 
     companion object {
         fun newId(): String = "t" + java.util.UUID.randomUUID().toString().replace("-", "").take(10)

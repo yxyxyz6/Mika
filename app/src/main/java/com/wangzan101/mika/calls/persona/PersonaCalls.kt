@@ -14,6 +14,8 @@ import com.wangzan101.mika.frontdesk.deskModel
 import com.wangzan101.mika.settings.DecisionSettings
 import com.wangzan101.mika.settings.ProviderStore
 import com.wangzan101.mika.settings.modelForRoleConfig
+import com.wangzan101.mika.settings.configById
+import com.wangzan101.mika.settings.effectiveRoles
 import com.wangzan101.mika.voice.model.ThinkModel
 import com.wangzan101.mika.voice.model.VoiceModelEnvironment
 import kotlinx.coroutines.withTimeout
@@ -47,6 +49,22 @@ object PersonaCalls {
                 return if (backups.isEmpty()) primary else FallbackChatModel(listOf(primary) + backups)
             }
         }.onFailure { Log.w(TAG, "own think model failed: ${it.message}") }
+        // v31:选「轻量模型」时作者的 deskModel 只把档位换到主模型上,轻量模型仍按设置里的档位(实测这台设成 max,
+        // gpt-6.1-terra 写一份计划要 90 秒,low 约 16 秒)。电话里按本通的档位重建轻量模型和它的备援。
+        if (selections?.think == ThinkModel.Light) runCatching {
+            val store = ProviderStore.get(context)
+            val choices = store.effectiveRoles()
+            val lightId = choices.resolveConfig(ModelRole.Light)
+            val primary = lightId?.let { store.modelForRoleConfig(ModelRole.Light, it, roleEffort = effort) }
+            if (primary != null) {
+                Log.i(TAG, "think model: light ${store.configById(lightId)?.model} effort=$effort")
+                val backups = if (!selections.thinkUseFallbackChain) emptyList() else choices.fallbacks(ModelRole.Light)
+                    .asSequence().filter { it != lightId }.distinct()
+                    .mapNotNull { store.modelForRoleConfig(ModelRole.Light, it, roleEffort = effort) }.toList()
+                return if (backups.isEmpty()) primary else FallbackChatModel(listOf(primary) + backups)
+            }
+            Log.w(TAG, "light model is a group or same-as-main: its own effort applies")
+        }.onFailure { Log.w(TAG, "light think model failed: ${it.message}") }
         return deskModel(context, mainEffort = effort)
     }
 
@@ -98,7 +116,7 @@ object PersonaCalls {
             task = fullTask, scene = scene, card = cfg.card, fishTags = cfg.fishTags, threshold = JEV_THRESHOLD, baseEffort = "low",
             chat = { system, user, effort ->
                 val model = models[effort] ?: thinkModel(app, effort)?.also { models[effort] = it } ?: error("no chat model")
-                val reply = withTimeout(60_000L) {
+                val reply = withTimeout(45_000L) {
                     model.complete(system, listOf(Message(Role.User, listOf(Part.Text(user)), Author.User)), emptyList())
                 }
                 reply.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }

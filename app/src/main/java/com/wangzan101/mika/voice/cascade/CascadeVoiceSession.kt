@@ -74,6 +74,11 @@ class CascadeVoiceSession internal constructor(
     maxUtteranceMs: Int = 30_000,
     /** Absolute loudness needed to open a turn; null keeps the detector's default (tuned for a handset mic). */
     minStartLevel: Float? = null,
+    /** Mika Dev:电话断句用的相对门限和底噪下限,见 [UtteranceDetector];0 / null 为作者原样。 */
+    relativeKeep: Float = 0f,
+    minFloor: Float? = null,
+    /** Mika Dev:回声尾巴过后再多这么久只认更响、更长的声音(防回声误判成对方开口),不再完全不听。 */
+    private val strictTailMs: Long = 0L,
 ) : CallRealtimeSession {
     /** Synthesized speech: 16-bit mono PCM at [sampleRate]. */
     class PcmAudioOut(val pcm: ByteArray, val sampleRate: Int)
@@ -87,7 +92,8 @@ class CascadeVoiceSession internal constructor(
 
     private val lock = Any()
     private val detector = if (minStartLevel != null)
-        UtteranceDetector(silenceMs, INPUT_RATE, maxUtteranceMs = maxUtteranceMs, minStart = minStartLevel, minKeep = minStartLevel * 0.7f)
+        UtteranceDetector(silenceMs, INPUT_RATE, maxUtteranceMs = maxUtteranceMs, minStart = minStartLevel, minKeep = minStartLevel * 0.7f,
+            relativeKeep = relativeKeep, minFloor = minFloor ?: UtteranceDetector.DEFAULT_MIN_FLOOR)
     else UtteranceDetector(silenceMs, INPUT_RATE, maxUtteranceMs = maxUtteranceMs)
     private var levelLogAt = 0L
     private var levelMax = 0f
@@ -99,14 +105,23 @@ class CascadeVoiceSession internal constructor(
      */
     fun prefetchSpeech(text: String) {
         if (closed || text.isBlank()) return
-        val splitter = SentenceSplitter()
-        val pieces = splitter.push(text) + listOfNotNull(splitter.flush())
-        pieces.forEach { piece ->
+        pieces(text).forEach { piece ->
             val old = prefetched[piece]
             if (old == null || (old.isCompleted && old.getCompletionExceptionOrNull() != null)) {
                 prefetched[piece] = scope.async { speak(ttsText(piece)) }
             }
         }
+    }
+
+    /** Mika Dev:拨号时已经开始合成的句子([SpeechPrefetch]),接通后并进来;这里已有的不覆盖。 */
+    fun adoptPrefetched(prefetch: SpeechPrefetch) {
+        prefetch.cache.forEach { (piece, audio) -> prefetched.putIfAbsent(piece, audio) }
+    }
+
+    /** [text] 的每一段都已合成好(等它们合成完);有一段没有或失败为 false。 */
+    private suspend fun prefetchedReady(text: String): Boolean = pieces(text).all { piece ->
+        val d = prefetched[piece] ?: return@all false
+        runCatching { d.await() }.isSuccess
     }
 
     // ---- Mika Dev:人设与预合成计划器 ----
@@ -117,14 +132,24 @@ class CascadeVoiceSession internal constructor(
     @Volatile private var lastHeard = ""
     private var nextBranches: Job? = null
 
-    /** 接上人设和计划器;[plan] 好了以后把整通台词全部预合成。在开场白之前调。 */
+    /**
+     * 接上人设和计划器。计划器一建好就有代码拼的开场、来意、垫话和通用句([CallPlanner.quick]),这里先确保都在合成;
+     * 模型写的完整计划([plan])好了以后再把新分支、常驻问答预合成,模型写的来意合成好了、对方还没听到来意时换上它。
+     * 在开场白之前调。
+     */
     fun attachPersona(planner: CallPlanner?, plan: Deferred<CallPlan?>?, persona: Boolean) {
         this.persona = persona || planner != null
         this.planner = planner
+        planner?.quick?.texts()?.forEach(::prefetchSpeech)
         if (plan != null) scope.launch {
             val p = runCatching { plan.await() }.getOrNull() ?: return@launch
             p.texts().forEach(::prefetchSpeech)
             android.util.Log.i("MikaPersona", "prefetched ${p.texts().size} planned lines")
+            val better = p.altPurpose
+            if (planner != null && better.isNotBlank() && better != p.purpose) {
+                prefetchSpeech(better)
+                if (prefetchedReady(better)) planner.adoptPurpose(better)
+            }
         }
     }
 
@@ -143,7 +168,8 @@ class CascadeVoiceSession internal constructor(
             throw e
         } catch (e: Exception) {
             android.util.Log.w("MikaPersona", "planner turn failed: ${e.message}")
-            TurnDecision.Live("", "low", "planner failed")
+            // 垫一句(已预合成)再现想,不让对方干等
+            TurnDecision.Live(p.fillerFor(text), "low", "planner failed")
         }
         android.util.Log.i("MikaPersona", "turn: ${decision::class.simpleName} ${(decision as? TurnDecision.Say)?.id.orEmpty()}")
         when (decision) {
@@ -229,12 +255,14 @@ class CascadeVoiceSession internal constructor(
                 if (detector.inSpeech) endUtterance(cancel = true)
                 return true
             }
+            // 回声尾巴过后的一小段:还可能有迟到的回声,只认更响、更长的声音(barge-in 的门限)
+            val strict = audible || (strictTailMs > 0L && audibleUntil > 0L && audibleUntil + echoTailMs + strictTailMs > now)
             var at = 0
             while (at < samples.size) {
                 val end = minOf(samples.size, at + FRAME)
                 val frame = samples.copyOfRange(at, end)
                 at = end
-                when (detector.push(frame, strict = audible)) {
+                when (detector.push(frame, strict = strict)) {
                     UtteranceDetector.Signal.Start -> startUtterance(detector.takePreroll())
                     UtteranceDetector.Signal.Speech -> recorder?.feed(frame)
                     UtteranceDetector.Signal.End -> endUtterance(cancel = false)
@@ -366,7 +394,7 @@ class CascadeVoiceSession internal constructor(
             detector.reset()
             session?.cancel()
         } else {
-            android.util.Log.i("MikaCascade", "utterance end after ${clock() - utteranceAt}ms")
+            android.util.Log.i("MikaCascade", "utterance end after ${clock() - utteranceAt}ms floor=${detector.floor}")
             session?.release()
             emit(VolcRealtimeEvent.UserSpeechEnded)
         }
@@ -618,5 +646,11 @@ class CascadeVoiceSession internal constructor(
         const val INPUT_RATE = 16_000
         const val OUTPUT_RATE = 24_000
         private const val FRAME = INPUT_RATE / 50
+
+        /** 一段话按朗读切成的句子,预合成缓存按它存取。 */
+        internal fun pieces(text: String): List<String> {
+            val splitter = SentenceSplitter()
+            return splitter.push(text) + listOfNotNull(splitter.flush())
+        }
     }
 }

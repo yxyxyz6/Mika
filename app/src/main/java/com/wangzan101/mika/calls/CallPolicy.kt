@@ -98,6 +98,26 @@ internal object CallPolicy {
 
     fun outgoingNumber(value: String): String? = normalized(value)?.takeIf(dialNumber::matches)
 
+    /**
+     * v31:从通讯录选来或存进场景模板的号码,规整成外拨页里的写法:先按 [outgoingNumber] 去掉空格、横线、括号
+     * (拨不了的短号、紧急号码、带分机暂停符的照旧为 null);大陆手机和带区号的座机去掉 +86/0086,
+     * 座机补回 0(与 [incomingMatchKey] 认同一个号码的规则一致)。
+     */
+    fun pickedNumber(value: String?): String? {
+        val normalized = value?.let(::outgoingNumber) ?: return null
+        mainlandMobile.matchEntire(normalized)?.let { return it.groupValues[1] }
+        if (normalized.startsWith("+86") || normalized.startsWith("0086")) {
+            mainlandLandline.matchEntire(normalized)?.let { return "0" + it.groupValues[1] }
+        }
+        return normalized
+    }
+
+    /** 110/119/120/122/112/999/911 这类紧急短号(规整后);编辑页提示用,拨号前另有系统的紧急号码判断。 */
+    fun isEmergencyShortNumber(value: String?): Boolean =
+        value?.trim()?.replace(spaces, "")?.removePrefix("+86")?.let { it in EMERGENCY_SHORT } == true
+
+    private val EMERGENCY_SHORT = setOf("110", "112", "119", "120", "122", "911", "999", "000")
+
     fun incomingNumber(value: String?): String? =
         value?.let(::normalized)?.takeIf(incomingNumber::matches)
 

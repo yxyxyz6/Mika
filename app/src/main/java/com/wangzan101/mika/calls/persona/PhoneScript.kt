@@ -182,6 +182,65 @@ branches 写 6-8 条，预测对方听完来意后最可能的回应，例如：
         return l
     }
 
+    // ---- 拨号瞬间用代码拼的开场和来意(不等模型) ----
+
+    /** 任务里写的打给谁:「」里的名字,或「打给…，」那一段;去掉括号里的分店、开头的「某」。没有为空。 */
+    fun calleeIn(task: String): String {
+        val head = task.split("\n机主资料")[0]
+        val raw = Regex("「([^」]{1,24})」").find(head)?.groupValues?.get(1)
+            ?: Regex("^打给([^，,。：:「」]{1,16})[，,：:]").find(head.trim())?.groupValues?.get(1)
+            ?: return ""
+        return Regex("[（(][^）)]*[）)]").replace(raw, "").removePrefix("某").trim()
+    }
+
+    /** 开场第一句:紧急电话直接说要什么;有对方名称时「喂，您好，是XX吧？」;没有时顺带自报「我是X的秘书」。 */
+    fun quickOpening(task: String, owner: String, scene: String?): String {
+        if (scene in EMERGENCY) return when (scene) {
+            "110" -> "您好，我要报警。"
+            "119" -> "您好，我要报火警。"
+            else -> "您好，我要叫救护车。"
+        }
+        val callee = calleeIn(task)
+        return if (callee.isNotEmpty()) "喂，您好，是${callee}吧？" else "喂，您好，我是${owner}的秘书。"
+    }
+
+    /** 不该念给对方听的交代:备选条件、底线、只问不办、回头再说这类。 */
+    private val PRIVATE_CLAUSE = Regex("^(?:没|若|如果|万一|要是|实在)[^，,]*的话|^(?:有|没有)[^，,]{0,8}(?:就|先)|先别|别答应|不要答应|不同意|不接受|只问不|说回头|回头确认|备选|底线|不能超过|最多只能")
+
+    /** 分句开头的「问清楚/问一下/问」改成「想问一下」(「问下周」的「下」不吃掉)。 */
+    private val ASK_START = Regex("^问(?:清楚|一下|问)?(?!一下)")
+
+    /** 一个分句开头已经是「我/想/请…」这类说法时不再加「想」。 */
+    private val SPOKEN_START = Regex("^(?:我|想|请|麻烦|您|帮|有|是|在|家里|今天|明天|后天|这周|本周|下周|最好|尽量|希望|大概|一共|总共|两|三|四|五|六|七|八|九|十|\\d)")
+
+    /**
+     * 来意:把任务文字改成第一人称的一两句——去掉「打给…，」、去掉不该说出口的交代([PRIVATE_CLAUSE]),
+     * 第一个分句前加「想」(「问清楚…」改成「想问一下…」);有对方名称时(开场没自报)前面加「我是X的秘书，」。
+     * 紧急电话不加自报,交给 [emergVoice] 和地址补全。
+     */
+    fun quickPurpose(task: String, owner: String, scene: String?): String {
+        val emergency = scene in EMERGENCY
+        var head = task.split("\n机主资料")[0].trim()
+        head = Regex("^打给[^，,。：:]{0,30}[，,：:]\\s*").replaceFirst(head, "")
+        val sentences = head.split(Regex("[。！!\\n]+")).map(String::trim).filter(String::isNotEmpty)
+        val out = mutableListOf<String>()
+        for (sentence in sentences) {
+            val clauses = sentence.split(Regex("[，,；;]")).map(String::trim).filter { it.isNotEmpty() && !PRIVATE_CLAUSE.containsMatchIn(it) }
+            if (clauses.isEmpty()) continue
+            val spoken = clauses.mapIndexed { i, c0 ->
+                val c = if (emergency) c0 else ASK_START.replaceFirst(c0.removePrefix("要求"), "想问一下")
+                if (i == 0 && out.isEmpty() && !emergency && !SPOKEN_START.containsMatchIn(c)) "想$c" else c
+            }
+            out += spoken.joinToString("，")
+            if (out.size >= 3) break
+        }
+        if (out.isEmpty()) return ""
+        var purpose = out.joinToString("。") + "。"
+        purpose = purpose.replace(Regex("\\s+(?=[\\u4e00-\\u9fa5])|(?<=[\\u4e00-\\u9fa5])\\s+"), "")
+        if (!emergency && calleeIn(task).isNotEmpty()) purpose = "我是${owner}的秘书，$purpose"
+        return tidy(purpose)
+    }
+
     val BACKCHANNEL = Regex("^(嗯+|嗯嗯|哦+|噢|啊|对+|对对对?|好+|是+|是的|行|ok|OK|okay)[。，,.!！]?$")
 
     // ---- 文字处理 ----

@@ -108,16 +108,13 @@ class CascadeEngine(private val context: Context, private val environment: Voice
     ): CascadeVoiceSession {
         blocker(use)?.let { throw VoiceModelError.IncompleteConfig("Standard call is not ready: $it") }
         val listen = listenRef(use)!!
-        val speakRef = speakRef(use)!!
         // 电话要的是快:主模型设了深度思考(max)时一句回复要好几秒,电话里统一用 low
         val think = thinkOverride ?: (if (use == CallUse.Phone) deskModel(context, mainEffort = "low") else thinkModel())
             ?: throw VoiceModelError.IncompleteConfig("No chat model")
         // 选的就是朗读/语音输入那一个时带上它的备援链(见 backupsFor),AI 电话自己另选的不带
-        val tts = environment.tts.createSpeaker(context, speakRef, TtsCapabilities())
+        val speakOne = speaker(use)
         // 备援链里的本机语音包通话也不用
         val listenBackups = environment.stt.backupsFor(listen).filterNot(OnDeviceCatalog::isOnDevice)
-        val voice = voice(use)
-        val speed = VoiceSettings.get(context).state.value.speed.takeIf { it > 0f && it != 1f }
         // 口语说明只放一次:前台的口语提示词自己已经带着。
         val system = if (instructions.startsWith(LlmBrain.SPOKEN_STYLE)) instructions else LlmBrain.SPOKEN_STYLE + "\n\n" + instructions
         val brain = LlmBrain(think, system, tools, background = background, log = { Log.w(TAG, it) }, recordRequest = use == CallUse.InApp)
@@ -126,29 +123,59 @@ class CascadeEngine(private val context: Context, private val environment: Voice
         return CascadeVoiceSession(
             brain = brain,
             listen = { feed -> environment.stt.start(context, listen, language, SttHooks(recorder = feed), listenBackups) },
-            speak = { text ->
-                val response = tts.synthesize(TtsRequest(text, voice = voice, speed = speed, format = "wav"))
-                val wav = Pcm16.parseWav(response.bytes)
-                    ?: throw VoiceModelError.Protocol(VoiceErrorCategory.UNSUPPORTED, "Speech is not WAV audio")
-                CascadeVoiceSession.PcmAudioOut(Pcm16.toBytes(wav.samples), wav.sampleRate)
-            },
-            silenceMs = s.silenceMs.coerceIn(VoiceSelections.MIN_SILENCE_MS, VoiceSelections.MAX_SILENCE_MS),
+            speak = speakOne,
+            // 电话断句要快：对方说完 0.7 秒就算一句（设置里的静音时长是给 App 里语音通话的，更短时照用户的）
+            silenceMs = (if (use == CallUse.Phone) minOf(s.silenceMs, PHONE_SILENCE_MS) else s.silenceMs)
+                .coerceIn(VoiceSelections.MIN_SILENCE_MS, VoiceSelections.MAX_SILENCE_MS),
             // 运营商电话会把 Mika 自己的声音回传过来，桥接播放也比计划晚：不让回声打断 Mika，说完后再忽略一段回声尾巴；
+            // 实测回声比 Mika 送出的声音晚不到 1 秒：完全不听的尾巴 1.5 秒，再 1.5 秒只认更响更长的声音。
             // 电话下行比手机麦克风小得多，开口门槛放低
             bargeIn = s.bargeIn && use != CallUse.Phone,
             echoTailMs = if (use == CallUse.Phone) PHONE_ECHO_TAIL_MS else 0L,
+            strictTailMs = if (use == CallUse.Phone) PHONE_STRICT_TAIL_MS else 0L,
             maxUtteranceMs = if (use == CallUse.Phone) PHONE_MAX_UTTERANCE_MS else 30_000,
             minStartLevel = if (use == CallUse.Phone) PHONE_MIN_START_LEVEL else null,
+            // 相对门限：说话中低于这句话音量的 15% 算静音（对方那头的背景声不再把一句话拖住）；
+            // 底噪下限压到 2e-5，电话下行底噪（约 3e-5）才跟得上
+            relativeKeep = if (use == CallUse.Phone) PHONE_RELATIVE_KEEP else 0f,
+            minFloor = if (use == CallUse.Phone) PHONE_MIN_FLOOR else null,
             meter = meter,
         )
     }
 
+    /** 用这条用途选的朗读模型合成一句,出 PCM。通话里和拨号前的预合成([prefetcher])共用。 */
+    private fun speaker(use: CallUse): suspend (String) -> CascadeVoiceSession.PcmAudioOut {
+        val tts = environment.tts.createSpeaker(context, speakRef(use)!!, TtsCapabilities())
+        val voice = voice(use)
+        val speed = VoiceSettings.get(context).state.value.speed.takeIf { it > 0f && it != 1f }
+        return { text ->
+            val response = tts.synthesize(TtsRequest(text, voice = voice, speed = speed, format = "wav"))
+            val wav = Pcm16.parseWav(response.bytes)
+                ?: throw VoiceModelError.Protocol(VoiceErrorCategory.UNSUPPORTED, "Speech is not WAV audio")
+            CascadeVoiceSession.PcmAudioOut(Pcm16.toBytes(wav.samples), wav.sampleRate)
+        }
+    }
+
+    /**
+     * Mika Dev:拨号时就开始合成要说的句子(开场、来意、垫话),接通后交给通话([CascadeVoiceSession.adoptPrefetched])。
+     * [ttsText] 是朗读前的改写,要和通话里一致。朗读没配好时为 null。
+     */
+    fun prefetcher(use: CallUse, scope: kotlinx.coroutines.CoroutineScope, ttsText: (String) -> String): SpeechPrefetch? =
+        runCatching { if (speakRef(use) == null) null else SpeechPrefetch(speaker(use), ttsText, scope) }
+            .onFailure { Log.w(TAG, "prefetch speaker failed: ${it.message}") }.getOrNull()
+
     private companion object {
         const val TAG = "MikaCascade"
         /** 电话线路回传 Mika 自己声音的尾巴：Mika 说完后这段时间内的声音不当成对方开口。 */
-        const val PHONE_ECHO_TAIL_MS = 3_000L
-        const val PHONE_MAX_UTTERANCE_MS = 15_000
+        const val PHONE_ECHO_TAIL_MS = 1_500L
+        /** 回声尾巴之后再这么久，只认比回声更响、更长的声音。 */
+        const val PHONE_STRICT_TAIL_MS = 1_500L
+        /** 一句话最长 10 秒就强制结束，交给识别和模型。 */
+        const val PHONE_MAX_UTTERANCE_MS = 10_000
         /** 运营商下行比手机麦克风小得多：按实测，电话里对方说话的电平常在 0.004–0.02。 */
         const val PHONE_MIN_START_LEVEL = 0.004f
+        const val PHONE_SILENCE_MS = 700
+        const val PHONE_RELATIVE_KEEP = 0.15f
+        const val PHONE_MIN_FLOOR = 0.00002f
     }
 }

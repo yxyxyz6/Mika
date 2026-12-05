@@ -20,7 +20,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardType
 import com.wangzan101.mika.R
+import com.wangzan101.mika.calls.CallPolicy
 import com.wangzan101.mika.calls.CallTaskBrief
 import com.wangzan101.mika.calls.persona.CallPersonaSettings
 import com.wangzan101.mika.calls.persona.PhoneScript
@@ -57,6 +68,10 @@ private const val EMERGENCY_NOTE = "Mika 不拨 110/119/120 等紧急号码，�
 
 internal fun sceneTypeLabel(key: String): String = PhoneScript.sceneLabel(key)
 
+/** v31:模板存的号码怎么显示:「张三 138…」或只有号码;没存为空。 */
+internal fun templateNumberLabel(t: SceneTemplate): String =
+    if (!t.hasNumber) "" else listOf(t.contact, "\u2066${t.number}\u2069").filter { it.isNotBlank() }.joinToString(" ")
+
 /** 编辑页里选中的场景类型下面那句:会准备哪些回答。 */
 private fun sceneNote(key: String): String {
     if (key == PhoneScript.SCENE_GENERAL) return "不套必问清单，按任务内容现想。"
@@ -74,7 +89,8 @@ internal fun CallTemplatePickerRow(draft: CallTaskDraft, enabled: Boolean, onMan
     var picking by remember { mutableStateOf(false) }
     var replacing by remember { mutableStateOf<SceneTemplate?>(null) }
     fun pick(t: SceneTemplate) {
-        if (draft.hasTask && draft.goal.trim() != t.task.trim()) replacing = t else draft.useTemplate(t)
+        val askTask = draft.hasTask && draft.goal.trim() != t.task.trim()
+        if (askTask || draft.templateNumberConflict(t)) replacing = t else draft.useTemplate(t)
     }
     ListRow(
         MikaIcons.ListChecks, "场景模板", first = true,
@@ -90,7 +106,8 @@ internal fun CallTemplatePickerRow(draft: CallTaskDraft, enabled: Boolean, onMan
             "选场景模板，任务会填进目标，可以再改",
             buildList {
                 cfg.templates.forEach { t ->
-                    add(SheetAction(t.name.ifBlank { "未命名" } + " · " + sceneTypeLabel(t.scene)) { pick(t) })
+                    val num = templateNumberLabel(t)
+                    add(SheetAction(t.name.ifBlank { "未命名" } + " · " + sceneTypeLabel(t.scene) + if (num.isEmpty()) "" else " · $num") { pick(t) })
                 }
                 if (draft.scene.isNotEmpty()) add(SheetAction("不用模板的场景类型", searchable = false) { draft.scene = "" })
                 add(SheetAction("管理模板", MikaIcons.Gear, searchable = false) { onManage() })
@@ -100,18 +117,48 @@ internal fun CallTemplatePickerRow(draft: CallTaskDraft, enabled: Boolean, onMan
         )
     }
     replacing?.let { t ->
-        TemplateReplaceDialog(t, onConfirm = { draft.useTemplate(t); replacing = null }, onDismiss = { replacing = null })
+        TemplateReplaceDialog(t, draft, onConfirm = { withNumber -> draft.useTemplate(t, withNumber); replacing = null },
+            onDismiss = { replacing = null })
     }
 }
 
-/** 草稿里已写了任务时套用模板前问一句。 */
+/**
+ * 套用模板前问一句:草稿里已写了别的任务,或模板存的号码和外拨页已填的号码不同(v31)。
+ * 号码不同时多一个勾选「号码也换成…」,默认勾上;不勾就只换任务。[onConfirm] 的参数是要不要换号码。
+ */
 @Composable
-internal fun TemplateReplaceDialog(t: SceneTemplate, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+internal fun TemplateReplaceDialog(t: SceneTemplate, draft: CallTaskDraft, onConfirm: (Boolean) -> Unit, onDismiss: () -> Unit) {
+    val askTask = draft.hasTask && draft.goal.trim() != t.task.trim()
+    val askNumber = draft.templateNumberConflict(t)
+    var withNumber by remember(t.id) { mutableStateOf(true) }
     MikaDialog(
         onDismissRequest = onDismiss,
         title = { Text("换成「${t.name.ifBlank { "未命名" }}」？") },
-        text = { Text("现在写的目标和补充交代会换成这个模板的任务，号码和 SIM 不变。") },
-        confirmButton = { TextButton(onConfirm, Modifier.testTag("call-template-replace")) { Text("换") } },
+        text = {
+            Column {
+                Text(when {
+                    askTask && askNumber -> "现在写的目标和补充交代会换成这个模板的任务，SIM 不变。"
+                    askTask -> "现在写的目标和补充交代会换成这个模板的任务，号码和 SIM 不变。"
+                    else -> "目标填这个模板的任务，SIM 不变。"
+                })
+                if (askNumber) Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(top = 8.dp)
+                        .toggleable(withNumber, role = Role.Checkbox) { withNumber = it }
+                        .testTag("call-template-replace-number"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(withNumber, onCheckedChange = null)
+                    Column(Modifier.padding(start = 8.dp)) {
+                        Text("号码也换成 ${templateNumberLabel(t)}")
+                        Text("现在是 \u2066${draft.number}\u2069" + draft.contactName.takeIf { it.isNotEmpty() }?.let { "（$it）" }.orEmpty(),
+                            color = MikaTheme.colors.ink3)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton({ onConfirm(askNumber && withNumber || (!askNumber && draft.number.isBlank())) }, Modifier.testTag("call-template-replace")) { Text("换") }
+        },
         dismissButton = { TextButton(onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
 }
@@ -159,7 +206,8 @@ private fun TemplateList(
         GroupCard(note = "点一个可以用它打电话、编辑、复制或删除。预设只是示例，店名、时间、地址按实际改。对话里也可以直接说「用餐厅订位模板，店换成…」。") {
             cfg.templates.forEachIndexed { i, t ->
                 ListRow(
-                    null, t.name.ifBlank { "未命名" }, subtitle = oneLine(t.task).ifEmpty { "未写任务" },
+                    null, t.name.ifBlank { "未命名" },
+                    subtitle = listOf(templateNumberLabel(t), oneLine(t.task).ifEmpty { "未写任务" }).filter { it.isNotEmpty() }.joinToString(" · "),
                     detail = if (t.emergency) EMERGENCY_NOTE else null, detailColor = MikaTheme.colors.warn,
                     first = i == 0, titleMaxLines = 1, onClick = { acting = t }, modifier = Modifier.testTag("call-template-row"),
                 ) { StatusPill(sceneTypeLabel(t.scene), if (t.emergency) PillTone.Warn else PillTone.Neutral) }
@@ -204,7 +252,7 @@ private fun TemplateList(
         MikaDialog(
             onDismissRequest = { restoring = false },
             title = { Text("恢复默认模板？") },
-            text = { Text("预设的 ${SceneTemplate.DEFAULTS.size} 个改回原样，删掉的放回来；你自己新建和复制的保留。") },
+            text = { Text("预设的 ${SceneTemplate.DEFAULTS.size} 个改回原样，删掉的放回来；给它们存的电话号码、你自己新建和复制的都保留。") },
             confirmButton = {
                 TextButton({ settings.restoreDefaultTemplates(); restoring = false }, Modifier.testTag("call-template-restore-confirm")) {
                     Text("恢复")
@@ -215,23 +263,68 @@ private fun TemplateList(
     }
 }
 
-/** 编辑一个模板:名称、场景类型、任务。改的是草稿,点「保存」才写下去;有没保存的改动就离开会先问一句。 */
+/**
+ * 编辑一个模板:名称、电话(v31,可选)、场景类型、任务。改的是草稿,点「保存」才写下去;有没保存的改动就离开会先问一句。
+ * 电话可以手填,也可以点行尾从系统通讯录选(选择器不要通讯录权限);紧急号码、短号存不了。
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TemplateEditor(template: SceneTemplate, isNew: Boolean, onSave: (SceneTemplate) -> Unit, onBack: () -> Unit) {
     var draft by remember(template.id) { mutableStateOf(template) }
     var leaving by remember { mutableStateOf(false) }
+    // 联系人名属于哪个号码:手改成别的号码后不再显示这个名字
+    var contactFor by remember(template.id) { mutableStateOf(template.number) }
+    var pickedName by remember(template.id) { mutableStateOf(template.contact) }
+    var pickProblem by remember(template.id) { mutableStateOf<String?>(null) }
+    val pickContact = rememberPhoneContactPicker { picked ->
+        when {
+            picked == null -> pickProblem = "这台手机没有可用的联系人选择器，请手动输入号码"
+            picked.number == null -> pickProblem = "「${picked.name.ifBlank { picked.raw }}」的号码 ${picked.raw} Mika 拨不了，没有填进来"
+            else -> {
+                pickProblem = null
+                pickedName = picked.name; contactFor = picked.number
+                draft = draft.copy(number = picked.number, contact = picked.name)
+            }
+        }
+    }
     val dirty = draft != template
     val taskLength = draft.task.trim().length
     val tooLong = taskLength > CallTaskBrief.MAX_GOAL_CHARS
-    val canSave = draft.name.isNotBlank() && draft.task.isNotBlank() && !tooLong && (dirty || isNew)
+    val numberText = draft.number.trim()
+    val emergencyNumber = CallPolicy.isEmergencyShortNumber(numberText)
+    val numberOk = numberText.isEmpty() || (!emergencyNumber && CallPolicy.pickedNumber(numberText) != null)
+    val canSave = draft.name.isNotBlank() && draft.task.isNotBlank() && !tooLong && numberOk && (dirty || isNew)
     fun leave() { if (dirty) leaving = true else onBack() }
     BackHandler { leave() }
 
     PageScaffold(if (isNew) "新建模板" else "编辑模板", onBack = { leave() }) {
-        GroupCard {
+        val numberNote = when {
+            pickProblem != null -> pickProblem!!
+            emergencyNumber -> "110/119/120 等紧急号码 Mika 不拨，存了也拨不出去；紧急情况请直接用手机拨打。"
+            !numberOk -> "号码要是 7–15 位数字，可以带 +86、空格或横线。"
+            numberText.isNotEmpty() && draft.emergency -> "紧急类模板只作示例：存了号码 Mika 也只拨普通号码，不拨紧急号码。"
+            numberText.isNotEmpty() -> (if (draft.contact.isNotBlank()) "联系人：${draft.contact}。" else "") +
+                "用这个模板时，外拨页号码空着就填进去；已有别的号码会先问你换不换。"
+            else -> "电话可不填。填了的话，用这个模板时外拨页号码空着就直接填上。"
+        }
+        GroupCard(
+            note = numberNote,
+            noteColor = if (pickProblem != null || emergencyNumber || !numberOk) MikaTheme.colors.bad else androidx.compose.ui.graphics.Color.Unspecified,
+        ) {
             InputRow("名称", draft.name, { v -> draft = draft.copy(name = v.replace('\n', ' ')) }, "比如：餐厅订位",
                 first = true, modifier = Modifier.testTag("call-template-name"))
+            InputRow("电话", draft.number, { v ->
+                pickProblem = null
+                val keep = pickedName.isNotBlank() && CallTaskDraft.sameNumber(v, contactFor)
+                draft = draft.copy(number = v.replace('\n', ' '), contact = if (keep) pickedName else "")
+            }, "可不填，也可从通讯录选", keyboard = KeyboardType.Phone,
+                modifier = Modifier.testTag("call-template-number"),
+                onClear = { pickProblem = null; draft = draft.copy(number = "", contact = "") }, clearDescription = "清空号码",
+                trailing = {
+                    IconButton(onClick = pickContact, modifier = Modifier.testTag("call-template-pick-contact")) {
+                        Icon(MikaIcons.Person, "从通讯录选", tint = MikaTheme.colors.ink3)
+                    }
+                })
         }
 
         GroupLabel("场景类型")
@@ -256,7 +349,11 @@ private fun TemplateEditor(template: SceneTemplate, isNew: Boolean, onSave: (Sce
 
         MikaButton(
             stringResource(R.string.save),
-            { onSave(draft.copy(name = draft.name.trim(), task = draft.task.trim())) },
+            {
+                val number = CallPolicy.pickedNumber(numberText).orEmpty()
+                onSave(draft.copy(name = draft.name.trim(), task = draft.task.trim(), number = number,
+                    contact = if (number.isEmpty()) "" else draft.contact.trim()))
+            },
             size = ButtonSize.Medium, enabled = canSave,
             modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 12.dp).testTag("call-template-save"),
         )

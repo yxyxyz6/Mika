@@ -234,13 +234,14 @@ private fun CallSettingsWorkspace(
 
     // Mika Dev:场景模板页「用这个打电话」:回到工作台的外拨页,把模板的任务和场景类型填进草稿;
     // 号码、SIM 照旧在外拨页填和选,拨号照旧经过确认框。草稿里已有任务时先问一句。
+    // v31:模板存了号码时,外拨页号码空着就填上;已有别的号码时同一个确认框里问换不换号码。
     val canEditTask = pendingLockedDial == null && !busy && !controlBusy
     fun useTemplate(t: SceneTemplate) {
         personaPage = 0
         settingsOpen = false
         tab = CallWorkspaceTab.Task
         taskNavigation++
-        if (taskDraft.hasTask) pendingTemplate = t else taskDraft.useTemplate(t)
+        if (taskDraft.hasTask || taskDraft.templateNumberConflict(t)) pendingTemplate = t else taskDraft.useTemplate(t)
     }
 
     fun openDeviceSettings() {
@@ -435,7 +436,7 @@ private fun CallSettingsWorkspace(
     }
 
     pendingTemplate?.let { t ->
-        TemplateReplaceDialog(t, onConfirm = { if (canEditTask) taskDraft.useTemplate(t); pendingTemplate = null },
+        TemplateReplaceDialog(t, taskDraft, onConfirm = { withNumber -> if (canEditTask) taskDraft.useTemplate(t, withNumber); pendingTemplate = null },
             onDismiss = { pendingTemplate = null })
     }
 

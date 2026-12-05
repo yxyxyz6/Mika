@@ -2,6 +2,7 @@ package com.wangzan101.mika.calls.persona
 
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -22,8 +23,10 @@ data class CallPlan(
     val fillS: String,
     val scene: String?,
     val emergency: Boolean,
+    /** 模型写的来意;合成好了、对方还没听到来意时换上它(见 [CallPlanner.adoptPurpose]),在那之前用代码拼的 [purpose]。 */
+    val altPurpose: String = "",
 ) {
-    /** 要预合成的所有句子。 */
+    /** 要预合成的所有句子(开场另算,接通时单独合成)。 */
     fun texts(branches: List<PlanLine> = this.branches): List<String> =
         (listOf(purpose, "嗯，好的。", ack, fillQ, fillS) + branches.map { it.say } + faq.map { it.say }).filter { it.isNotBlank() }.distinct()
 }
@@ -63,7 +66,13 @@ class CallPlanner(
     private val persona: String get() = PhoneScript.personaPrompt(card, fishTags, owner)
     private val prepEffort: String get() = if (emergency) "medium" else baseEffort
 
-    @Volatile var plan: CallPlan? = null
+    /**
+     * 拨号那一刻用代码拼好的计划:开场、来意(按任务文字和人设,不等模型)、确认音、垫话和通用电话句,
+     * 不带分支和常驻问答。接通时就按它说;模型写的完整计划([prep])到了再补上分支和问答。
+     */
+    val quick: CallPlan = quickPlan()
+
+    @Volatile var plan: CallPlan? = quick
         private set
     @Volatile var branches: List<PlanLine> = emptyList()
         private set
@@ -72,22 +81,60 @@ class CallPlanner(
     val transcript = java.util.Collections.synchronizedList(mutableListOf<Said>())
 
     private val kitTexts: Set<String> get() = setOf(card.hear, card.wait, card.whoami, card.fillQ, card.fillS).filter { it.isNotBlank() }.map { PhoneScript.withOwner(it, owner) }.toSet()
-    private val ack: String get() = card.ack.ifBlank { PersonaCard.DEFAULTS[0].ack }
-    private val fillQ: String get() = card.fillQ.ifBlank { PersonaCard.DEFAULTS[0].fillQ }
-    private val fillS: String get() = card.fillS.ifBlank { PersonaCard.DEFAULTS[0].fillS }
+    private val ack: String get() = PhoneScript.withOwner(card.ack.ifBlank { PersonaCard.DEFAULTS[0].ack }, owner)
+    private val fillQ: String get() = PhoneScript.withOwner(card.fillQ.ifBlank { PersonaCard.DEFAULTS[0].fillQ }, owner)
+    private val fillS: String get() = PhoneScript.withOwner(card.fillS.ifBlank { PersonaCard.DEFAULTS[0].fillS }, owner)
 
-    // ---- 响铃时:开场、来意、分支、常驻问答(两路并行) ----
+    /** 代码拼的计划(见 [quick]);紧急电话的来意按紧急口吻改、补上地址。 */
+    private fun quickPlan(): CallPlan {
+        val opening = PhoneScript.quickOpening(task, owner, scene)
+        var purpose = PhoneScript.quickPurpose(task, owner, scene)
+        if (emergency) {
+            purpose = PhoneScript.emergVoice(purpose, "", owner)
+            val am = PhoneScript.addrIn(task)
+            if (am.isNotEmpty() && !purpose.contains(am.takeLast(6))) purpose = purpose.trimEnd('。') + "。地址是$am。"
+        }
+        purpose = PhoneScript.dedupeName(PhoneScript.secretary(purpose), owner)
+        var cl = PhoneScript.callLines(card, emergency).map { it.copy(say = PhoneScript.secretary(PhoneScript.withOwner(it.say, owner))) }
+        if (emergency) cl = cl.map { it.copy(say = PhoneScript.emergVoice(it.say, it.whenText, owner)) }
+        return CallPlan(opening, purpose, emptyList(), uniq(cl), emptyMap(), ack, fillQ, fillS, scene, emergency)
+    }
+
+    /** 模型写的来意已经合成好:对方还没听到来意(还在开场)就换上它。 */
+    fun adoptPurpose(text: String) {
+        val p = plan ?: return
+        if (stage == "opening" && text.isNotBlank()) {
+            plan = p.copy(purpose = text)
+            log("purpose from model adopted")
+        }
+    }
+
+    /** 对方说完一句、要现想时先垫的那句(问句垫「我想一下」,别的垫「嗯，好的」);都是预合成过的。 */
+    fun fillerFor(heard: String): String = if (PhoneScript.QUESTION_LIVE.containsMatchIn(heard)) fillQ else fillS
+
+    // ---- 拨号后后台:分支、常驻问答(两路并行,各自限时;开场和来意不靠它) ----
     suspend fun prep(): CallPlan? = coroutineScope {
         val req = PhoneScript.requiredFor(scene, task)
         var extra = ""
         if (req.isNotEmpty()) extra += "\n\n必写清单（每条都要写一条 faq，id 必须原样使用）：\n" + req.joinToString("\n") { "- " + it.id + "：对方" + it.ask }
         if (emergency) extra += "\n\n" + PhoneScript.EMERG_RULE
-        val faqJob = async { runCatching { chat(PhoneScript.FAQ_SYS + persona, "任务：$task$extra", prepEffort) }.getOrNull() }
-        val main = runCatching { chat(PhoneScript.PREP_SYS + persona, "任务：$task" + (if (emergency) "\n\n" + PhoneScript.EMERG_RULE else ""), prepEffort) }
-            .onFailure { log("prep failed: ${it.message}") }.getOrNull()
+        val t0 = System.currentTimeMillis()
+        val faqJob = async {
+            runCatching { withTimeoutOrNull(PREP_TIMEOUT_MS) { chat(PhoneScript.FAQ_SYS + persona, "任务：$task$extra", prepEffort) } }
+                .onFailure { log("prep faq failed: ${it.message}") }.getOrNull()
+                .also { log("prep faq ${if (it == null) "none" else "ok"} after ${System.currentTimeMillis() - t0}ms effort=$prepEffort") }
+        }
+        val main = runCatching {
+            withTimeoutOrNull(PREP_TIMEOUT_MS) { chat(PhoneScript.PREP_SYS + persona, "任务：$task" + (if (emergency) "\n\n" + PhoneScript.EMERG_RULE else ""), prepEffort) }
+        }.onFailure { log("prep failed: ${it.message}") }.getOrNull()
+        log("prep main ${if (main == null) "none" else "ok"} after ${System.currentTimeMillis() - t0}ms effort=$prepEffort")
         val faqText = faqJob.await()
-        val j = parseJson(main) ?: run { log("prep: no JSON"); return@coroutineScope null }
-        val fj = parseJson(faqText) ?: JsonObject(emptyMap())
+        val fj0 = parseJson(faqText)
+        // 主计划没回来:有常驻问答就只补问答,开场、来意照代码拼的;两样都没有就整通按代码拼的计划 + 现想
+        val j = parseJson(main) ?: if (fj0 == null) {
+            log("prep: no JSON, keep quick plan"); return@coroutineScope null
+        } else JsonObject(emptyMap())
+        val fj = fj0 ?: JsonObject(emptyMap())
         val faq = lines(fj["faq"], faq = true).toMutableList()
         val have = faq.map { it.id }.toSet()
         for (r in req) if (r.id !in have) {
@@ -117,8 +164,11 @@ class CallPlanner(
         var cl = PhoneScript.callLines(card, emergency).map { it.copy(say = PhoneScript.secretary(PhoneScript.withOwner(it.say, owner))) }
         if (emergency) cl = cl.map { it.copy(say = PhoneScript.emergVoice(it.say, it.whenText, owner)) }
         val facts = (fj["facts"] as? JsonObject)?.mapValues { (_, v) -> (v as? JsonPrimitive)?.contentOrNull ?: v.toString() }.orEmpty()
-        if (opening.isBlank()) opening = if (emergency) "您好。" else "喂，您好。"
-        val p = CallPlan(opening, purpose, uniq(branches), uniq(faqFinal + cl), facts, ack, fillQ, fillS, scene, emergency)
+        if (opening.isBlank()) opening = quick.opening
+        // 开场在接通时已经按代码拼的说了;来意先用代码拼的(已预合成),模型写的合成好后再换(见 adoptPurpose)
+        val current = plan ?: quick
+        val p = CallPlan(quick.opening, current.purpose, uniq(branches), uniq(faqFinal + cl), facts, ack, fillQ, fillS, scene, emergency,
+            altPurpose = purpose.takeIf { it.isNotBlank() && it != current.purpose }.orEmpty())
         plan = p
         this@CallPlanner.branches = p.branches
         log("prep ok scene=$scene emergency=$emergency branches=${p.branches.size} faq=${p.faq.size}")
@@ -131,8 +181,8 @@ class CallPlanner(
         val fq = p.faq.joinToString("\n") { "- " + it.whenText }
         val em = if (p.emergency) "\n\n" + PhoneScript.EMERG_RULE else ""
         val text = runCatching {
-            chat(PhoneScript.NEXT_SYS + persona + em, "任务：$task" + (if (fq.isNotEmpty()) "\n\n常驻问答（已覆盖）：\n$fq" else "") +
-                "\n\n通话记录：\n" + transcriptText(transcript.toList()), baseEffort)
+            withTimeoutOrNull(NEXT_TIMEOUT_MS) { chat(PhoneScript.NEXT_SYS + persona + em, "任务：$task" + (if (fq.isNotEmpty()) "\n\n常驻问答（已覆盖）：\n$fq" else "") +
+                "\n\n通话记录：\n" + transcriptText(transcript.toList()), baseEffort) }
         }.getOrNull()
         val j = parseJson(text) ?: return null
         var b = lines(j["branches"], faq = false)
@@ -267,6 +317,9 @@ class CallPlanner(
     fun said(text: String) { if (text.isNotBlank()) transcript += Said(true, text) }
 
     companion object {
+        /** 预备计划每一路最多等这么久(低档位 gpt-6.1-terra 实测约 16 秒);开场和来意不等它。 */
+        const val PREP_TIMEOUT_MS = 30_000L
+        const val NEXT_TIMEOUT_MS = 20_000L
         private val WRONG_PARTY = Regex("打错|不是|没有这|哪位找|你找谁|wrong number", RegexOption.IGNORE_CASE)
 
         fun transcriptText(tr: List<Said>): String = tr.joinToString("\n") { (if (it.us) "我方" else "对方") + "：" + it.text }

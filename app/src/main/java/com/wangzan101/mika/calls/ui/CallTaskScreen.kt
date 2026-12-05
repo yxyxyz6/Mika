@@ -64,6 +64,23 @@ internal class CallTaskDraft {
     /** Mika Dev:套用的场景模板的场景类型(见 CallTaskBrief.scene);空 = 没套模板。 */
     var scene by mutableStateOf("")
     var simOverride by mutableStateOf<String?>(null)
+    /**
+     * v31:号码是从通讯录或带号码的场景模板来的时,那个联系人的名字和当时的号码;
+     * 号码被改成别的([contactName] 对不上)就不再显示名字。只在内存和草稿保存里,不进拨号任务。
+     */
+    var contact by mutableStateOf("")
+    var contactNumber by mutableStateOf("")
+
+    /** 现在号码对应的联系人名(号码改过就为空)。 */
+    val contactName: String
+        get() = contact.takeIf { it.isNotBlank() && sameNumber(number, contactNumber) }.orEmpty()
+
+    /** 填一个选来的号码(通讯录或模板),带上联系人名。 */
+    fun putNumber(value: String, name: String) {
+        number = value
+        contact = name
+        contactNumber = value
+    }
 
     /** Any typed character counts, whitespace included, so it can be cleared and undo never writes over it. */
     val hasContent: Boolean
@@ -74,12 +91,20 @@ internal class CallTaskDraft {
     val hasTask: Boolean
         get() = goal.isNotBlank() || questions.isNotBlank() || context.isNotBlank() || constraints.isNotBlank()
 
-    /** 套用场景模板:目标换成模板的任务、带上场景类型,补充交代清空;号码和 SIM 不动。 */
-    fun useTemplate(t: com.wangzan101.mika.calls.persona.SceneTemplate) {
+    /**
+     * 套用场景模板:目标换成模板的任务、带上场景类型,补充交代清空;SIM 不动。
+     * v31:[withNumber] 为真且模板存了号码时号码也换成它(调用方先按 [templateNumberConflict] 问过);否则号码不动。
+     */
+    fun useTemplate(t: com.wangzan101.mika.calls.persona.SceneTemplate, withNumber: Boolean = number.isBlank()) {
         goal = t.task
         scene = t.scene
         questions = ""; context = ""; constraints = ""
+        if (withNumber && t.hasNumber) putNumber(t.number, t.contact)
     }
+
+    /** 模板存的号码和外拨页已填的号码不是同一个:套用前要问一句要不要也换号码。 */
+    fun templateNumberConflict(t: com.wangzan101.mika.calls.persona.SceneTemplate): Boolean =
+        t.hasNumber && number.isNotBlank() && !sameNumber(number, t.number)
 
     fun fill(number: String, brief: CallTaskBrief) {
         this.number = number
@@ -89,9 +114,10 @@ internal class CallTaskDraft {
         constraints = brief.constraints
         scene = brief.scene
         simOverride = null
+        contact = ""; contactNumber = ""
     }
 
-    fun snapshotFields(): List<String> = listOf(number, goal, questions, context, constraints, simOverride.orEmpty(), scene)
+    fun snapshotFields(): List<String> = listOf(number, goal, questions, context, constraints, simOverride.orEmpty(), scene, contactName)
 
     fun pressDialKey(key: Char) { numberInput = replaceNumberSelection(numberInput, key.toString()) }
 
@@ -103,8 +129,9 @@ internal class CallTaskDraft {
      */
     fun clearText(): ClearedCallTaskText? {
         if (!hasContent) return null
-        val cleared = ClearedCallTaskText(number, goal, questions, context, constraints, scene)
+        val cleared = ClearedCallTaskText(number, goal, questions, context, constraints, scene, contactName)
         number = ""; goal = ""; questions = ""; context = ""; constraints = ""; scene = ""
+        contact = ""; contactNumber = ""
         return cleared
     }
 
@@ -113,16 +140,23 @@ internal class CallTaskDraft {
         if (hasContent) return false
         number = cleared.number; goal = cleared.goal; questions = cleared.questions
         context = cleared.context; constraints = cleared.constraints; scene = cleared.scene
+        if (cleared.contact.isNotEmpty()) { contact = cleared.contact; contactNumber = cleared.number }
         return true
     }
 
     companion object {
+        /** 两个写法是不是同一个号码(+86、空格、横线不算区别),和来电名单认号码的规则一致。 */
+        fun sameNumber(a: String, b: String): Boolean {
+            val ka = CallPolicy.incomingMatchKey(a) ?: return a.trim() == b.trim() && a.isNotBlank()
+            return ka == CallPolicy.incomingMatchKey(b)
+        }
+
         val Saver = listSaver<CallTaskDraft, String>(
             save = { draft -> listOf(draft.number, draft.goal, draft.questions, draft.context,
-                draft.constraints, draft.simOverride.orEmpty(), draft.scene) },
+                draft.constraints, draft.simOverride.orEmpty(), draft.scene, draft.contact, draft.contactNumber) },
             restore = { fields ->
-                // 6 项是 v30 以前存下的(没有场景类型)
-                fields.takeIf { it.size == 6 || it.size == 7 }?.let {
+                // 6 项是 v30 以前存下的(没有场景类型),7 项是 v30 的(没有联系人名)
+                fields.takeIf { it.size in 6..9 }?.let {
                     CallTaskDraft().apply {
                         number = it[0]
                         goal = it[1]
@@ -131,6 +165,8 @@ internal class CallTaskDraft {
                         constraints = it[4]
                         simOverride = it[5].takeIf(String::isNotEmpty)
                         scene = it.getOrNull(6).orEmpty()
+                        contact = it.getOrNull(7).orEmpty()
+                        contactNumber = it.getOrNull(8).orEmpty()
                     }
                 }
             },
@@ -141,13 +177,15 @@ internal class CallTaskDraft {
 /** Text taken out by "clear draft"; lives only in memory and is never written to saved state. */
 internal class ClearedCallTaskText(
     val number: String, val goal: String, val questions: String, val context: String, val constraints: String,
-    val scene: String = "",
+    val scene: String = "", val contact: String = "",
 ) {
     override fun toString(): String = "ClearedCallTaskText(redacted)"
 }
 
 internal data class CallTaskSubmission(
     val number: String, val simId: String?, val simLabel: String, val voiceName: String, val brief: CallTaskBrief,
+    /** v31:号码对应的联系人名(通讯录或模板带来的),只在确认框里显示。 */
+    val contact: String = "",
 ) {
     override fun toString(): String = "CallTaskSubmission(redacted)"
 }
@@ -192,9 +230,26 @@ internal fun CallTaskScreen(
 
     feedback?.let { CallFeedback(it) }
     val numberError = draft.number.isNotBlank() && number == null
+    // v31:从通讯录选号码(系统选择器,不要通讯录权限);选到拨不了的号码时在号码下面说一句
+    var pickProblem by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(draft.number) { if (pickProblem != null && draft.number.isNotEmpty()) pickProblem = null }
+    val pickContact = rememberPhoneContactPicker { picked ->
+        when {
+            picked == null -> pickProblem = "这台手机没有可用的联系人选择器，请手动输入号码"
+            picked.number == null -> pickProblem = "「${picked.name.ifBlank { picked.raw }}」的号码 ${picked.raw} Mika 拨不了（只拨 7–15 位普通号码，不拨紧急号码和短号）"
+            else -> { draft.putNumber(picked.number, picked.name); pickProblem = null }
+        }
+    }
     GroupCard(Modifier.testTag("call-task-fields")) {
         CallFieldRow(MikaIcons.Phone, draft.numberInput, { draft.numberInput = it }, stringResource(R.string.calls_number),
-            editable, "call-number", error = if (numberError) stringResource(R.string.calls_task_number_hint) else null) {
+            editable, "call-number", error = when {
+                numberError -> stringResource(R.string.calls_task_number_hint)
+                pickProblem != null -> pickProblem
+                else -> null
+            }, note = draft.contactName.takeIf { it.isNotEmpty() && !numberError }) {
+            IconButton(onClick = pickContact, enabled = editable, modifier = Modifier.testTag("call-pick-contact")) {
+                Icon(MikaIcons.Person, "从通讯录选", tint = MikaTheme.colors.ink3)
+            }
             IconButton(onClick = { dialPadOpen = !dialPadOpen }, enabled = editable, modifier = Modifier.testTag("call-dial-keypad-toggle")) {
                 Icon(MikaIcons.Keyboard, stringResource(if (dialPadOpen) R.string.calls_hide_dialpad else R.string.calls_show_dialpad),
                     tint = if (dialPadOpen) MikaTheme.colors.accent else MikaTheme.colors.ink3)
@@ -289,7 +344,7 @@ internal fun CallTaskScreen(
             stringResource(R.string.calls_task_review),
             {
                 if (number != null && brief != null) {
-                    review = CallTaskSubmission(number, sim?.id, sim?.label ?: missingSim, voiceSummary, brief)
+                    review = CallTaskSubmission(number, sim?.id, sim?.label ?: missingSim, voiceSummary, brief, draft.contactName)
                 }
             },
             Modifier.weight(1f).testTag("call-task-review"),
@@ -468,9 +523,9 @@ private fun CallQuestionsField(
 @Composable
 private fun CallFieldRow(
     icon: ImageVector, value: TextFieldValue, onValue: (TextFieldValue) -> Unit, placeholder: String,
-    enabled: Boolean, tag: String, error: String? = null, trailing: @Composable () -> Unit,
+    enabled: Boolean, tag: String, error: String? = null, note: String? = null, trailing: @Composable () -> Unit,
 ) {
-    CallFieldRowFrame(icon, value.text.isEmpty(), placeholder, single = true, error, trailing) {
+    CallFieldRowFrame(icon, value.text.isEmpty(), placeholder, single = true, error, trailing, note = note) {
         BasicTextField(
             value, onValue, Modifier.fillMaxWidth().testTag(tag), enabled = enabled, singleLine = true,
             textStyle = MikaType.Body.copy(color = MikaTheme.colors.ink, textDirection = TextDirection.Ltr),
@@ -483,10 +538,13 @@ private fun CallFieldRow(
 @Composable
 private fun CallFieldRowFrame(
     icon: ImageVector, empty: Boolean, placeholder: String, single: Boolean, error: String?,
-    trailing: (@Composable () -> Unit)? = null, field: @Composable () -> Unit,
+    trailing: (@Composable () -> Unit)? = null,
+    /** v31:输入框下面一行灰字(如号码对应的联系人名);有错误时显示错误。 */
+    note: String? = null,
+    field: @Composable () -> Unit,
 ) {
     val c = MikaTheme.colors
-    val compact = single && error == null
+    val compact = single && error == null && note == null
     Row(
         Modifier.fillMaxWidth().heightIn(min = MikaSize.RowMin)
             .padding(start = 16.dp, end = if (trailing != null) 4.dp else 16.dp, top = if (compact) 0.dp else 12.dp,
@@ -501,6 +559,7 @@ private fun CallFieldRowFrame(
                 field()
             }
             error?.let { Text(it, Modifier.padding(top = 6.dp), style = MikaType.Caption, color = c.bad) }
+                ?: note?.let { Text(it, Modifier.padding(top = 4.dp), style = MikaType.Caption, color = c.ink3) }
         }
         trailing?.invoke()
     }
@@ -563,7 +622,8 @@ private fun CallTaskReviewDialog(submission: CallTaskSubmission, canDial: Boolea
         text = {
             Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                TaskReviewField(stringResource(R.string.calls_number), "\u2066${submission.number}\u2069")
+                TaskReviewField(stringResource(R.string.calls_number), "\u2066${submission.number}\u2069" +
+                    submission.contact.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty())
                 TaskReviewField(stringResource(R.string.calls_sim), submission.simLabel)
                 TaskReviewField(stringResource(R.string.calls_voice_title), submission.voiceName)
                 TaskReviewField(stringResource(R.string.calls_task_goal), submission.brief.goal)

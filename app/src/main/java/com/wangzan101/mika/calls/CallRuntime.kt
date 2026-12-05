@@ -509,6 +509,8 @@ class CallRuntime(internal val app: MikaApp) {
         var plan: kotlinx.coroutines.Deferred<com.wangzan101.mika.calls.persona.CallPlan?>? = null
         /** Mika Dev:本通电话按人设说话(朗读口语化、显示去语气标签、自称秘书)。 */
         var persona = false
+        /** Mika Dev v31:拨号时就开始合成的开场、来意、垫话,接通后交给通话。 */
+        var speech: com.wangzan101.mika.voice.cascade.SpeechPrefetch? = null
     }
 
     internal class CallProblem(message: String) : Exception(message)

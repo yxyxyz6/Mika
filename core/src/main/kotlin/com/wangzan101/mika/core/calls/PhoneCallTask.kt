@@ -16,8 +16,11 @@ data class PhoneCallTask(
     override fun toString() = "PhoneCallTask(questions=${questions.size})"
 }
 
-/** Mika Dev:用户在电话设置里存的一个场景模板,列给模型套用(名称、场景类型、任务文字)。 */
-data class PhoneCallTemplate(val name: String, val scene: String, val task: String)
+/**
+ * Mika Dev:用户在电话设置里存的一个场景模板,列给模型套用(名称、场景类型、任务文字)。
+ * v31:[number] 是用户给这个模板预存的号码(空 = 没存),[contact] 是从通讯录选号码时的联系人名。
+ */
+data class PhoneCallTemplate(val name: String, val scene: String, val task: String, val number: String = "", val contact: String = "")
 
 // These limits match the Android CallTaskBrief used by the native call runtime.
 private const val GOAL_LIMIT = 400

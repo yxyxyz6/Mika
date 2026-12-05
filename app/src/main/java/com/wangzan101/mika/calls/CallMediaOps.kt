@@ -45,16 +45,19 @@ internal suspend fun CallRuntime.probeAudio(): Boolean {
 internal suspend fun CallRuntime.runAudio(w: Work, helper: IMikaShell, session: CallRealtimeSession, pushOwnerTask: Boolean = false,
                                          canCue: Boolean = true) {
     val languageTag = callLanguageTag()
-    // Mika Dev:外拨有任务时开场白用拨号前准备好的那句(最多再等 2.5 秒),再把计划器接到标准通话上
+    // Mika Dev:外拨有任务时开场白用拨号时按代码拼好的那句(v31 起不再等模型的计划,也不退回「喂，您好」),
+    // 再把拨号时开始合成的声音和计划器接到标准通话上
     val outgoingTask = w.direction == CallDirection.OUTGOING && w.task != null
-    val plan = if (outgoingTask) w.plan?.let { d -> withTimeoutOrNull(2_500L) { d.await() } } else null
-    if (BuildConfig.DEBUG || plan != null || w.plan != null) Log.i("MikaPersona", "opening plan ready=${plan != null}: ${plan?.opening?.take(30)}")
+    val opening = if (outgoingTask) w.planner?.quick?.opening?.takeIf { it.isNotBlank() } else null
+    if (BuildConfig.DEBUG || w.planner != null) Log.i("MikaPersona", "opening (code) ready=${opening != null} llmPlan=${w.plan?.isCompleted}: ${opening?.take(30)}")
     val greeting = when {
-        plan != null && plan.opening.isNotBlank() -> plan.opening
+        opening != null -> opening
         outgoingTask -> CallPolicy.outgoingTaskGreeting(languageTag)
         else -> CallPolicy.spokenGreeting(w.config.greeting, hasTask = w.task != null, languageTag = languageTag)
     }
-    if (w.persona) (session as? com.wangzan101.mika.voice.cascade.CascadeVoiceSession)?.attachPersona(w.planner, w.plan, persona = true)
+    val cascadeSession = session as? com.wangzan101.mika.voice.cascade.CascadeVoiceSession
+    w.speech?.let { cascadeSession?.adoptPrefetched(it) }
+    if (w.persona) cascadeSession?.attachPersona(w.planner, w.plan, persona = true)
     val notification = app.getString(
         if (greeting.isBlank()) R.string.calls_notification_connected_waiting else R.string.calls_notification_connected,
     )

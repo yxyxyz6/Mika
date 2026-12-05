@@ -171,6 +171,12 @@ internal suspend fun CallRuntime.runWork(w: Work) {
         if (w.persona && personaCfg.scripted && personaTask != null && w.planner == null) {
             val planner = PersonaCalls.planner(app, personaCfg, personaTask, personaScene)
             w.planner = planner
+            // v31:开场、来意按代码拼好(不等模型),连同确认音、垫话、通用句现在就开始合成,接通时已经有声音可放
+            w.speech = cascade.prefetcher(CallUse.Phone, scope, com.wangzan101.mika.calls.persona.PhoneScript::speakable)?.also { sp ->
+                val first = listOf(planner.quick.opening, planner.quick.purpose)
+                sp.prefetchInOrder(first, planner.quick.texts() - first.toSet())
+            }
+            Log.i("MikaPersona", "quick plan opening=${planner.quick.opening.take(30)} purpose=${planner.quick.purpose.take(40)}")
             w.plan = scope.async(Dispatchers.IO) {
                 try {
                     planner.prep()

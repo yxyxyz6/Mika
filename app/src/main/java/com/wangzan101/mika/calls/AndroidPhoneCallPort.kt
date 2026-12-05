@@ -60,6 +60,6 @@ class AndroidPhoneCallPort(private val runtime: CallRuntime) : PhoneCallPort {
     /** Mika Dev:电话设置 › 通话人设 › 场景模板,列给拨号工具,用户说「用某某模板」时模型照着填任务和场景类型。 */
     override fun callTemplates(): List<PhoneCallTemplate> = runCatching {
         com.wangzan101.mika.calls.persona.CallPersonaSettings.get(runtime.app).state.value.templates
-            .map { PhoneCallTemplate(it.name, it.scene, it.task) }
+            .map { PhoneCallTemplate(it.name, it.scene, it.task, it.number, it.contact) }
     }.getOrDefault(emptyList())
 }
