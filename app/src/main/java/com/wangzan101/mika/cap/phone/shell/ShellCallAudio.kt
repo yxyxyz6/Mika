@@ -644,7 +644,8 @@ internal class ShellCallAudio(private val context: Context) {
                     flushStage = UplinkFlushStage.PLAY
                     track.play()
                     flushStage = UplinkFlushStage.PRIME
-                    primePlayback()
+                    // Mika Dev:华为上 flush 后重新 prime 偶尔失败,直接重建播放轨,不让整通电话断掉
+                    runCatching { primePlayback() }.onFailure { rebuildPlayback(SystemClock.elapsedRealtime()) }
                     flushStage = UplinkFlushStage.DONE
                 } finally {
                     playbackDiagnostics.recordFlush(SystemClock.elapsedRealtime() - started)

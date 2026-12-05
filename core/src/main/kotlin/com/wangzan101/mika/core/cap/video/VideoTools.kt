@@ -189,10 +189,16 @@ internal object VideoGenerate : AgentTool {
         Prompts.tool("video_generate"),
         mapOf(
             "prompt" to str("What the video should show, 1-4000 characters."),
-            "durationSec" to int("Duration in seconds; the model's capability range applies.", 1, 60),
-            "aspect" to str("Aspect ratio, e.g. 16:9 or 9:16.", listOf("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")),
-            "resolution" to str("Resolution, e.g. 480p, 720p or 1080p.", listOf("480p", "720p", "1080p", "4k")),
+            "durationSec" to int("Duration in seconds the user chose; the model's capability range applies.", 1, 60),
+            "aspect" to str("Aspect ratio the user chose, e.g. 16:9 or 9:16.", listOf("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")),
+            "resolution" to str("Leave empty unless a prompt-only video_generate call listed more than one resolution for this model and the user picked one of those."),
             "first_frame_path" to str("Optional workspace image path to use as the first frame."),
+            "last_frame_path" to str("Optional workspace image path to use as the last frame (only if the model supports it)."),
+            "reference_paths" to str("Optional reference images (outfit, hair, style), workspace paths separated by commas."),
+            "style" to str("Optional style preset ID the user chose (see the model's style list)."),
+            "custom_style" to str("Optional free-text style description, up to 2000 characters."),
+            "skill" to str("Optional camera/transition preset IDs the user chose, comma-separated."),
+            "custom_skill" to str("Optional free-text camera movement description, up to 2000 characters."),
             "name" to str("Optional file name to suggest, without a path."),
         ), listOf("prompt"))
 
@@ -203,13 +209,34 @@ internal object VideoGenerate : AgentTool {
         val port = cap.generation ?: return fail("video_unavailable", "Video generation is not configured.")
         val prompt = a.str("prompt", max = 4000)!!.trim()
         val caps = port.capabilities
-        // 没指定时用设置里的默认值;设置里的值这个模型不支持时退回它支持的,免得每次都因为默认值报错
-        val duration = a.int("durationSec", 1, 60) ?: cap.defaultDuration.coerceIn(caps.durations.first, caps.durations.last)
-        val aspect = a.str("aspect") ?: cap.defaultAspect.takeIf { it in caps.aspects } ?: caps.aspects.first()
-        val resolution = a.str("resolution") ?: cap.defaultResolution.takeIf { it in caps.resolutions } ?: caps.resolutions.first()
-        if (duration !in port.capabilities.durations) throw ArgError("durationSec", "this model supports ${port.capabilities.durations.first}-${port.capabilities.durations.last}s")
+        // Mika Dev:用户没说的参数直接用设置里的默认值,不再问
+        val dflt = port.defaults.orEmpty().split(',').map { it.trim() }
+        val dDur = dflt.firstOrNull { it.endsWith("s") }?.removeSuffix("s")?.toIntOrNull()
+        val dAspect = dflt.firstOrNull { it in caps.aspects }
+        val dRes = dflt.firstOrNull { it in caps.resolutions }
+        val duration = a.int("durationSec", 1, 60) ?: dDur
+            ?: (if (caps.durationChoices.isNotEmpty()) caps.durationChoices.first() else cap.defaultDuration.coerceIn(caps.durations.first, caps.durations.last))
+        val aspect = a.str("aspect") ?: dAspect ?: cap.defaultAspect.takeIf { it in caps.aspects } ?: caps.aspects.first()
+        val resolution = if (caps.resolutions.size == 1) caps.resolutions.first()
+            else (a.str("resolution")?.takeIf { it in caps.resolutions } ?: dRes ?: cap.defaultResolution.takeIf { it in caps.resolutions } ?: caps.resolutions.first())
+        val durText = if (caps.durationChoices.isNotEmpty()) caps.durationChoices.joinToString(" / ") + "s"
+            else "${caps.durations.first}-${caps.durations.last}s"
+        val res = resolution ?: caps.resolutions.first()
+        if (caps.durationChoices.isNotEmpty()) {
+            if (duration !in caps.durationChoices) throw ArgError("durationSec", "this model supports $durText")
+        } else if (duration !in port.capabilities.durations) throw ArgError("durationSec", "this model supports $durText")
         if (aspect !in port.capabilities.aspects) throw ArgError("aspect", "this model does not support $aspect")
-        if (resolution !in port.capabilities.resolutions) throw ArgError("resolution", "this model does not support $resolution")
+        if (res !in port.capabilities.resolutions) throw ArgError("resolution", "this model does not support $res")
+        val style = a.str("style", max = 100)?.trim()?.takeIf { it.isNotEmpty() }
+        if (style != null && caps.styles.isNotEmpty() && style !in caps.styles) throw ArgError("style", "use one of ${caps.styles.joinToString(", ")}")
+        val skill = a.str("skill", max = 500)?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.takeIf { it.isNotEmpty() }
+        skill?.firstOrNull { caps.skills.isNotEmpty() && it !in caps.skills }?.let { throw ArgError("skill", "unknown preset $it; use ${caps.skills.joinToString(", ")}") }
+        val customStyle = a.str("custom_style", max = 2000)?.trim()?.takeIf { it.isNotEmpty() }
+        val customSkill = a.str("custom_skill", max = 2000)?.trim()?.takeIf { it.isNotEmpty() }
+        val last = a.str("last_frame_path", max = 500)?.trim()?.takeIf { it.isNotEmpty() }?.let { workspacePath(it) }
+        val refs = a.str("reference_paths", max = 2000)?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.map { workspacePath(it) }.orEmpty()
+        if (refs.size > maxOf(caps.maxReferenceImages, 0)) throw ArgError("reference_paths", "this model takes at most ${caps.maxReferenceImages} reference images")
+        if (last != null && !caps.supportsLastFrame) throw ArgError("last_frame_path", "this model does not support a last frame")
         if (!cap.reserve()) {
             return fail("task_video_limit_reached", "This task already used its video allowance (${cap.used()}/${cap.maxPerTask}).")
         }
@@ -218,7 +245,9 @@ internal object VideoGenerate : AgentTool {
         // 收下之后的超时、断网、下载失败,以及提交后不知道建没建成的,都不退,免得模型重试又建一个付费任务。
         var submitted = false
         val generated = try {
-            port.generate(VideoGenerationRequest(prompt, duration, aspect, resolution, first)) { stage ->
+            port.generate(VideoGenerationRequest(prompt, duration, aspect, res, first,
+                style = style, customStyle = customStyle, skill = skill?.joinToString(","), customSkill = customSkill,
+                lastFramePath = last, referencePaths = refs)) { stage ->
                 if (stage == VideoJobStage.Submitted) submitted = true
             }
         } catch (e: CancellationException) {

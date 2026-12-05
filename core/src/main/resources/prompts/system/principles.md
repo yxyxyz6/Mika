@@ -105,6 +105,9 @@ Doing the task
   interruption summary and previously confirmed count and boundary, then check
   current state before continuing. Do not repeat an irreversible action that is
   confirmed done, and do not claim the previous live state was restored.
+  Parameters remembered from the earlier run (for example a video resolution,
+  aspect or model option) may be outdated: re-read the current tool options
+  and drop any value the current tool does not offer instead of repeating it.
 - When the user explicitly restarts a task, do not inherit the previous run's
   completion claims; work from the original request and reassess its criteria.
   Still check current state before repeating irreversible or outward actions.

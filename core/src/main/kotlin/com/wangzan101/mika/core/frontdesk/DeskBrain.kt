@@ -35,6 +35,9 @@ interface ReplyContext {
 
 /** The conversational brain: the "think" step of a standard call, and the front desk that talks while tasks run behind it. */
 interface DeskBrain {
+    /** Mika Dev:记下对方说的话但不回(这一句由预先写好的台词接,见 CallPlanner)。 */
+    fun heard(userText: String) {}
+
     /** Answers [userText]; cancelled when the user starts talking again. */
     suspend fun reply(userText: String, ctx: ReplyContext)
 
@@ -120,6 +123,8 @@ class LlmBrain(
         val merged = last.parts.filterIsInstance<Part.Text>().joinToString("") { it.text } + "\n" + text
         this[lastIndex] = Message(role, listOf(Part.Text(merged)), if (author == Author.User) Author.User else last.author)
     }
+
+    override fun heard(userText: String) = addUser(userText, Author.User)
 
     override fun remember(assistantText: String) {
         synchronized(lock) {

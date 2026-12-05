@@ -25,7 +25,8 @@ class ArkSeedanceTest {
     @Test fun registryFindsTheBackendByAddressAndId() {
         assertSame(ArkSeedance, VideoBackends.forBaseUrl("https://ark.cn-beijing.volces.com/api/v3"))
         assertSame(OpenAiVideos, VideoBackends.forBaseUrl("https://api.openai.com/v1"))
-        assertNull(VideoBackends.forBaseUrl("https://api.deepseek.com"))
+        // 本分支的 OpenAI 兼容视频后端认任何 http(s) 地址(给自建 / 中转网关用),方舟官方地址仍排在前面
+        assertSame(OpenAiVideos, VideoBackends.forBaseUrl("https://relay.example.com/api/v3"))
         assertSame(ArkSeedance, VideoBackends.of("ark-seedance"))
         assertNull(VideoBackends.of("later-protocol"))
     }

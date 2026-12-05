@@ -48,6 +48,8 @@ data class ImageSettingsState(
     val askBeforeGenerate: Boolean = false,
     /** 服务商/模型不支持改图时用户在设置里关掉；关掉后 image_edit 不发给模型。 */
     val supportsEdit: Boolean = true,
+    /** Mika Dev:备用服务商/模型,主的失败时按顺序自动换。 */
+    val backups: List<ImageChoice> = emptyList(),
 ) {
     companion object {
         const val DEFAULT_MAX_PER_TASK = 8
@@ -74,6 +76,29 @@ class ImageModelSettings(private val prefs: SharedPreferences) {
     fun setAskBeforeGenerate(on: Boolean) = update { copy(askBeforeGenerate = on) }
 
     fun setSupportsEdit(on: Boolean) = update { copy(supportsEdit = on) }
+
+    fun addBackup(choice: ImageChoice) = update { copy(backups = backups + choice) }
+    fun moveBackup(from: Int, to: Int) = update {
+        if (from !in backups.indices || to !in backups.indices) this
+        else copy(backups = backups.toMutableList().apply { add(to, removeAt(from)) })
+    }
+    fun removeBackup(index: Int) = update { copy(backups = backups.filterIndexed { i, _ -> i != index }) }
+    fun updateBackup(index: Int, choice: ImageChoice) = update { copy(backups = backups.mapIndexed { i, c -> if (i == index) choice else c }) }
+
+    /** 某个选择(主或备用)的能力,按它的协议给。 */
+    fun capabilitiesFor(choice: ImageChoice): ImageCapabilities {
+        val base = when (choice.protocol) {
+            ImageProtocol.OpenAiImages -> ImageCapabilities(
+                supportsEdit = true, maxReferences = 4, maxCount = 4,
+                aspects = setOf(ImageAspect.Square, ImageAspect.Portrait, ImageAspect.Landscape),
+            )
+            ImageProtocol.GeminiImage -> ImageCapabilities(
+                supportsEdit = true, maxReferences = 4, maxCount = 4,
+                aspects = ImageAspect.entries.toSet(),
+            )
+        }
+        return if (_state.value.supportsEdit) base else base.copy(supportsEdit = false, maxReferences = 0)
+    }
 
     /** 这次选的服务商/模型能做什么。能力按协议给初值，用户可再关掉改图。 */
     fun capabilities(): ImageCapabilities? {
@@ -114,6 +139,11 @@ class ImageModelSettings(private val prefs: SharedPreferences) {
             put("model", choice.model)
             put("protocol", choice.protocol.wire)
         }
+        put("backups", kotlinx.serialization.json.buildJsonArray {
+            state.backups.forEach { b ->
+                add(buildJsonObject { put("providerId", b.providerId); put("model", b.model); put("protocol", b.protocol.wire) })
+            }
+        })
     }
 
     private fun decode(obj: JsonObject): ImageSettingsState {
@@ -132,6 +162,12 @@ class ImageModelSettings(private val prefs: SharedPreferences) {
             askBeforeSave = bool("askBeforeSave", true),
             askBeforeGenerate = bool("askBeforeGenerate", false),
             supportsEdit = bool("supportsEdit", true),
+            backups = (obj["backups"] as? kotlinx.serialization.json.JsonArray).orEmpty().mapNotNull { e ->
+                val o = e as? JsonObject ?: return@mapNotNull null
+                val pid = (o["providerId"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+                val pr = ImageProtocol.of((o["protocol"] as? JsonPrimitive)?.contentOrNull) ?: return@mapNotNull null
+                ImageChoice(pid, (o["model"] as? JsonPrimitive)?.contentOrNull.orEmpty(), pr)
+            },
         )
     }
 

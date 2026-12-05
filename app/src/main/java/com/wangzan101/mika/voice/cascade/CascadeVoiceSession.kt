@@ -3,6 +3,10 @@ package com.wangzan101.mika.voice.cascade
 import com.wangzan101.mika.calls.CallRealtimeSession
 import com.wangzan101.mika.calls.VolcRealtimeEvent
 import com.wangzan101.mika.calls.VolcRealtimeException
+import com.wangzan101.mika.calls.persona.CallPlan
+import com.wangzan101.mika.calls.persona.CallPlanner
+import com.wangzan101.mika.calls.persona.PhoneScript
+import com.wangzan101.mika.calls.persona.TurnDecision
 import com.wangzan101.mika.core.frontdesk.DeskBrain
 import com.wangzan101.mika.core.frontdesk.ReplyContext
 import com.wangzan101.mika.core.model.usage.ConversationMeter
@@ -16,6 +20,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -25,6 +30,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import java.util.concurrent.ConcurrentHashMap
@@ -83,6 +89,93 @@ class CascadeVoiceSession internal constructor(
     private val detector = if (minStartLevel != null)
         UtteranceDetector(silenceMs, INPUT_RATE, maxUtteranceMs = maxUtteranceMs, minStart = minStartLevel, minKeep = minStartLevel * 0.7f)
     else UtteranceDetector(silenceMs, INPUT_RATE, maxUtteranceMs = maxUtteranceMs)
+    private var levelLogAt = 0L
+    private var levelMax = 0f
+    private val prefetched = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<PcmAudioOut>>()
+
+    /**
+     * Starts synthesizing [text] now so the opening line is ready the moment the audio bridge opens.
+     * Mika Dev:预合成的音频整通电话都留着(同一句再说不用再合成);合成失败的那句下次重来。
+     */
+    fun prefetchSpeech(text: String) {
+        if (closed || text.isBlank()) return
+        val splitter = SentenceSplitter()
+        val pieces = splitter.push(text) + listOfNotNull(splitter.flush())
+        pieces.forEach { piece ->
+            val old = prefetched[piece]
+            if (old == null || (old.isCompleted && old.getCompletionExceptionOrNull() != null)) {
+                prefetched[piece] = scope.async { speak(ttsText(piece)) }
+            }
+        }
+    }
+
+    // ---- Mika Dev:人设与预合成计划器 ----
+    /** 本通电话按人设说话:朗读前口语化([PhoneScript.speakable])、显示去掉语气标签、自称秘书。 */
+    @Volatile private var persona = false
+    /** 外拨有任务时的计划器:对方说完一句先让它(Jev)选预合成的话,选不中再交给 [brain] 现想。 */
+    @Volatile private var planner: CallPlanner? = null
+    @Volatile private var lastHeard = ""
+    private var nextBranches: Job? = null
+
+    /** 接上人设和计划器;[plan] 好了以后把整通台词全部预合成。在开场白之前调。 */
+    fun attachPersona(planner: CallPlanner?, plan: Deferred<CallPlan?>?, persona: Boolean) {
+        this.persona = persona || planner != null
+        this.planner = planner
+        if (plan != null) scope.launch {
+            val p = runCatching { plan.await() }.getOrNull() ?: return@launch
+            p.texts().forEach(::prefetchSpeech)
+            android.util.Log.i("MikaPersona", "prefetched ${p.texts().size} planned lines")
+        }
+    }
+
+    /** 送去朗读的文字:人设通话按嘴上说的写法改(号码分组、6:30→六点半);语气标签保留。 */
+    private fun ttsText(piece: String): String = if (persona) PhoneScript.speakable(piece) else piece
+
+    /** 显示用:去掉 Fish 语气标签。 */
+    private fun shown(piece: String): String = if (persona) PhoneScript.untag(piece).trim() else piece
+
+    /** 对方说完一句:先问计划器,能直接播预合成的就播,不然垫一句再让模型现想。 */
+    private suspend fun planned(p: CallPlanner, text: String, ctx: ReplyContext) {
+        p.heard(text)
+        val decision = try {
+            p.turn(text)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("MikaPersona", "planner turn failed: ${e.message}")
+            TurnDecision.Live("", "low", "planner failed")
+        }
+        android.util.Log.i("MikaPersona", "turn: ${decision::class.simpleName} ${(decision as? TurnDecision.Say)?.id.orEmpty()}")
+        when (decision) {
+            is TurnDecision.Quiet -> brain.heard(text)
+            is TurnDecision.Say -> {
+                brain.heard(text)
+                val ack = decision.ack?.takeIf { it.isNotBlank() }
+                if (ack != null) ctx.say(ack + "\n")
+                ctx.say(decision.say)
+                val said = listOfNotNull(ack, decision.say).joinToString("")
+                brain.remember(said)
+                p.said(said)
+                if (decision.end) android.util.Log.i("MikaPersona", "planned line ends the call: ${decision.id}")
+            }
+            is TurnDecision.Live -> {
+                if (decision.filler.isNotBlank()) ctx.say(decision.filler + "\n")
+                val buf = StringBuilder()
+                brain.reply(text, object : ReplyContext {
+                    override suspend fun say(delta: String) { buf.append(delta); ctx.say(delta) }
+                    override suspend fun callTool(name: String, arguments: JsonObject): JsonObject? = ctx.callTool(name, arguments)
+                })
+                p.said(listOf(decision.filler, buf.toString()).filter { it.isNotBlank() }.joinToString(""))
+            }
+        }
+        // 后台预测下一轮对方会说什么,新分支先合成好
+        synchronized(lock) {
+            nextBranches?.cancel()
+            nextBranches = scope.launch {
+                runCatching { p.next() }.getOrNull()?.forEach { prefetchSpeech(it.say) }
+            }
+        }
+    }
     @Volatile private var closed = false
     @Volatile private var muted = false
 
@@ -125,6 +218,13 @@ class CascadeVoiceSession internal constructor(
         synchronized(lock) {
             if (muted) return true
             val audible = isAudible()
+            val now = clock()
+            levelMax = maxOf(levelMax, Pcm16.level(samples))
+            if (now - levelLogAt >= 1_000L) {
+                android.util.Log.i("MikaCascade", "in level max=${levelMax} floor=${detector.floor} audible=$audible inSpeech=${detector.inSpeech}")
+                levelLogAt = now
+                levelMax = 0f
+            }
             if (audible && !bargeIn) {
                 if (detector.inSpeech) endUtterance(cancel = true)
                 return true
@@ -148,6 +248,7 @@ class CascadeVoiceSession internal constructor(
     override fun sendGreeting(text: String): Boolean {
         if (closed || text.isBlank()) return false
         synchronized(lock) {
+            planner?.said(text)
             startReply {
                 brain.remember(text)
                 it.say(text)
@@ -214,7 +315,10 @@ class CascadeVoiceSession internal constructor(
 
     // ---- listen ----
 
+    private var utteranceAt = 0L
     private fun startUtterance(preroll: ShortArray) {
+        utteranceAt = clock()
+        android.util.Log.i("MikaCascade", "utterance start floor=${detector.floor}")
         interrupt(byUser = true)
         emit(VolcRealtimeEvent.UserSpeaking)
         val feed = FeedRecorder()
@@ -262,6 +366,7 @@ class CascadeVoiceSession internal constructor(
             detector.reset()
             session?.cancel()
         } else {
+            android.util.Log.i("MikaCascade", "utterance end after ${clock() - utteranceAt}ms")
             session?.release()
             emit(VolcRealtimeEvent.UserSpeechEnded)
         }
@@ -294,6 +399,7 @@ class CascadeVoiceSession internal constructor(
                 return fatal(result.error)
             }
             is Heard.Text -> {
+                android.util.Log.i("MikaCascade", "heard ${clock() - utteranceAt}ms after start, current=$current, text=${result.text.take(40)}")
                 failures.set(0)
                 val text = listOf(held, result.text).filter { it.isNotBlank() }.joinToString(" ")
                 when {
@@ -302,7 +408,9 @@ class CascadeVoiceSession internal constructor(
                     else -> {
                         held = ""
                         emit(VolcRealtimeEvent.UserTranscript(text, isFinal = true, isCompleteFinal = true, isCurrentTurn = true))
-                        startReply { brain.reply(text, it) }
+                        lastHeard = text
+                        val p = planner
+                        if (p != null) startReply { planned(p, text, it) } else startReply { brain.reply(text, it) }
                     }
                 }
                 return false
@@ -407,8 +515,14 @@ class CascadeVoiceSession internal constructor(
         val pieces = Channel<String>(Channel.UNLIMITED)
         val splitter = SentenceSplitter()
         val player = launch { play(pieces) }
+        val replyT0 = clock()
+        var firstText = true
         val ctx = object : ReplyContext {
             override suspend fun say(delta: String) {
+                if (firstText && delta.isNotBlank()) {
+                    firstText = false
+                    android.util.Log.i("MikaCascade", "llm first text +${clock() - replyT0}ms")
+                }
                 splitter.push(delta).forEach { pieces.send(it) }
             }
 
@@ -436,9 +550,14 @@ class CascadeVoiceSession internal constructor(
 
     private suspend fun play(pieces: Channel<String>) {
         var started = false
-        for (piece in pieces) {
+        for (raw in pieces) {
+            // Mika Dev:人设通话统一自称「X的秘书」(被问是不是机器人时说 AI 秘书,见 PhoneScript.secretary)
+            val piece = if (persona) PhoneScript.secretary(raw, lastHeard) else raw
+            val ttsT0 = clock()
             val audio = try {
-                speak(piece)
+                (cachedSpeech(piece) ?: speak(ttsText(piece))).also {
+                    android.util.Log.i("MikaCascade", "tts ${piece.length} chars ${clock() - ttsT0}ms: ${piece.take(20)}")
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -449,10 +568,11 @@ class CascadeVoiceSession internal constructor(
             val pcm = toOutput(audio)
             if (pcm.isEmpty()) continue
             if (!started) {
+                android.util.Log.i("MikaCascade", "reply audio starts ${clock() - utteranceAt}ms after last utterance start")
                 started = true
                 emit(VolcRealtimeEvent.AssistantAudioStarted)
             }
-            emit(VolcRealtimeEvent.AssistantTranscript(piece))
+            shown(piece).takeIf { it.isNotBlank() }?.let { emit(VolcRealtimeEvent.AssistantTranscript(it)) }
             val chunk = OUTPUT_RATE * 2 * chunkMs / 1000
             var at = 0
             while (at < pcm.size) {
@@ -468,6 +588,19 @@ class CascadeVoiceSession internal constructor(
         if (started) {
             emit(VolcRealtimeEvent.AssistantTextEnded)
             emit(VolcRealtimeEvent.AssistantAudioEnded)
+        }
+    }
+
+    /** 预合成好的这句(整通电话都可复用);没有或合成失败为 null。 */
+    private suspend fun cachedSpeech(piece: String): PcmAudioOut? {
+        val d = prefetched[piece] ?: return null
+        return try {
+            d.await()
+        } catch (e: CancellationException) {
+            if (d.isCancelled) { prefetched.remove(piece, d); null } else throw e
+        } catch (e: Exception) {
+            prefetched.remove(piece, d)
+            null
         }
     }
 

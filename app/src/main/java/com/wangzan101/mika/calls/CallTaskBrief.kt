@@ -10,6 +10,11 @@ data class CallTaskBrief(
     val questions: List<String> = emptyList(),
     val context: String = "",
     val constraints: String = "",
+    /**
+     * Mika Dev:套用的场景模板带来的场景类型(「餐厅」「110」「通用」…,见 PhoneScript.SCENES);空 = 没套模板,
+     * 电话按任务文字猜场景。旧记录里没有这一项,读出来就是空。
+     */
+    val scene: String = "",
 ) {
     /** Validate before dialing and detach the pending call from any mutable form inputs. */
     fun validatedSnapshot(): CallTaskBrief {
@@ -22,8 +27,10 @@ data class CallTaskBrief(
         require(normalizedQuestions.all { it.length in 1..MAX_QUESTION_CHARS }) { "每项必问事项需为 1–200 字" }
         require(normalizedContext.length <= MAX_CONTEXT_CHARS) { "本次背景最多 1000 字" }
         require(normalizedConstraints.length <= MAX_CONSTRAINT_CHARS) { "本次边界最多 600 字" }
+        val normalizedScene = scene.trim()
+        require(normalizedScene.length <= MAX_SCENE_CHARS) { "场景类型最多 16 字" }
         return CallTaskBrief(normalizedGoal, Collections.unmodifiableList(normalizedQuestions),
-            normalizedContext, normalizedConstraints)
+            normalizedContext, normalizedConstraints, normalizedScene)
     }
 
     override fun toString(): String = "CallTaskBrief(questions=${questions.size})"
@@ -34,5 +41,6 @@ data class CallTaskBrief(
         const val MAX_QUESTION_CHARS = 200
         const val MAX_CONTEXT_CHARS = 1_000
         const val MAX_CONSTRAINT_CHARS = 600
+        const val MAX_SCENE_CHARS = 16
     }
 }

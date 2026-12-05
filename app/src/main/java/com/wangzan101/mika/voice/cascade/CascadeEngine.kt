@@ -103,11 +103,15 @@ class CascadeEngine(private val context: Context, private val environment: Voice
         prior: List<Turn> = emptyList(),
         background: DeskBackground? = null,
         meter: ConversationMeter? = null,
+        /** Mika Dev:电话的思考模型(沿用「通话方式 › 想」的选择,按本通电话的思考档位建);null 用前台模型。 */
+        thinkOverride: ChatModel? = null,
     ): CascadeVoiceSession {
         blocker(use)?.let { throw VoiceModelError.IncompleteConfig("Standard call is not ready: $it") }
         val listen = listenRef(use)!!
         val speakRef = speakRef(use)!!
-        val think = thinkModel() ?: throw VoiceModelError.IncompleteConfig("No chat model")
+        // 电话要的是快:主模型设了深度思考(max)时一句回复要好几秒,电话里统一用 low
+        val think = thinkOverride ?: (if (use == CallUse.Phone) deskModel(context, mainEffort = "low") else thinkModel())
+            ?: throw VoiceModelError.IncompleteConfig("No chat model")
         // 选的就是朗读/语音输入那一个时带上它的备援链(见 backupsFor),AI 电话自己另选的不带
         val tts = environment.tts.createSpeaker(context, speakRef, TtsCapabilities())
         // 备援链里的本机语音包通话也不用

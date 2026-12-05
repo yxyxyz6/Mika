@@ -6,30 +6,26 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** OpenAI 视频接口(Videos API)的声明对照官方文档:seconds 4/8/12,size 宽x高。 */
+/** 本分支的 OpenAI 兼容视频后端:任何 http(s) 网关;模型框可填多个 ID,第一个是基础模型(5/8/10 秒),其余按 ID 里的秒数对应长视频。 */
 class OpenAiVideosTest {
-    @Test fun servesOpenAiAndHttpsV1Gateways() {
-        assertTrue(OpenAiVideos.serves("https://api.openai.com/v1"))
-        assertTrue(OpenAiVideos.serves("https://relay.example.com/v1/"))
-        assertFalse(OpenAiVideos.serves("http://relay.example.com/v1"))
-        assertFalse(OpenAiVideos.serves("https://api.deepseek.com"))
-        assertFalse(OpenAiVideos.serves("https://relay.example.com/api/v3"))
+    @Test fun servesAnyHttpAddressButArkStaysOnSeedance() {
+        assertTrue(OpenAiVideos.serves("https://relay.example.com/v1"))
+        assertTrue(OpenAiVideos.serves("http://192.168.1.2:8080/v1"))
         assertFalse(OpenAiVideos.serves("not a url"))
-        // 方舟官方地址排在前面,仍走 Seedance
         assertSame(ArkSeedance, VideoBackends.forBaseUrl("https://ark.cn-beijing.volces.com/api/v3"))
         assertSame(OpenAiVideos, VideoBackends.of("openai-videos"))
     }
 
-    @Test fun secondsSnapToTheDocumentedValues() {
-        assertEquals(listOf(4, 4, 8, 8, 12, 12), listOf(1, 5, 6, 9, 10, 30).map(OpenAiVideos::seconds))
+    @Test fun durationChoicesComeFromTheListedModels() {
+        assertEquals(listOf(5, 8, 10), OpenAiVideos.capabilities("base-model").durationChoices)
+        assertEquals(listOf(5, 8, 10, 20, 30), OpenAiVideos.capabilities("base, long-20s, long-30s").durationChoices)
     }
 
-    @Test fun sizesFollowAspectAndResolution() {
-        assertEquals("1280x720", OpenAiVideos.size("16:9", "720p"))
-        assertEquals("720x1280", OpenAiVideos.size("9:16", "720p"))
-        assertEquals("1792x1024", OpenAiVideos.size("16:9", "1080p"))
-        assertEquals(setOf("720p"), OpenAiVideos.capabilities("sora-2").resolutions)
-        assertEquals(setOf("720p", "1080p"), OpenAiVideos.capabilities("sora-2-pro").resolutions)
-        assertEquals(4..12, OpenAiVideos.capabilities("sora-2").durations)
+    @Test fun theModelIsPickedByDuration() {
+        val ids = "base, long-20s, long-30s"
+        assertEquals("base", OpenAiVideos.modelFor(ids, 8))
+        assertEquals("long-20s", OpenAiVideos.modelFor(ids, 20))
+        assertEquals("long-30s", OpenAiVideos.modelFor(ids, 30))
+        assertEquals("base", OpenAiVideos.modelFor(ids, 40))
     }
 }

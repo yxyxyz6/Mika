@@ -61,12 +61,25 @@ internal class CallTaskDraft {
     var questions by mutableStateOf("")
     var context by mutableStateOf("")
     var constraints by mutableStateOf("")
+    /** Mika Dev:套用的场景模板的场景类型(见 CallTaskBrief.scene);空 = 没套模板。 */
+    var scene by mutableStateOf("")
     var simOverride by mutableStateOf<String?>(null)
 
     /** Any typed character counts, whitespace included, so it can be cleared and undo never writes over it. */
     val hasContent: Boolean
         get() = number.isNotEmpty() || goal.isNotEmpty() || questions.isNotEmpty() ||
-            context.isNotEmpty() || constraints.isNotEmpty()
+            context.isNotEmpty() || constraints.isNotEmpty() || scene.isNotEmpty()
+
+    /** 已经写了任务(号码不算):套用场景模板会换掉这些,先问一句。 */
+    val hasTask: Boolean
+        get() = goal.isNotBlank() || questions.isNotBlank() || context.isNotBlank() || constraints.isNotBlank()
+
+    /** 套用场景模板:目标换成模板的任务、带上场景类型,补充交代清空;号码和 SIM 不动。 */
+    fun useTemplate(t: com.wangzan101.mika.calls.persona.SceneTemplate) {
+        goal = t.task
+        scene = t.scene
+        questions = ""; context = ""; constraints = ""
+    }
 
     fun fill(number: String, brief: CallTaskBrief) {
         this.number = number
@@ -74,10 +87,11 @@ internal class CallTaskDraft {
         questions = brief.questions.joinToString("\n")
         context = brief.context
         constraints = brief.constraints
+        scene = brief.scene
         simOverride = null
     }
 
-    fun snapshotFields(): List<String> = listOf(number, goal, questions, context, constraints, simOverride.orEmpty())
+    fun snapshotFields(): List<String> = listOf(number, goal, questions, context, constraints, simOverride.orEmpty(), scene)
 
     fun pressDialKey(key: Char) { numberInput = replaceNumberSelection(numberInput, key.toString()) }
 
@@ -89,8 +103,8 @@ internal class CallTaskDraft {
      */
     fun clearText(): ClearedCallTaskText? {
         if (!hasContent) return null
-        val cleared = ClearedCallTaskText(number, goal, questions, context, constraints)
-        number = ""; goal = ""; questions = ""; context = ""; constraints = ""
+        val cleared = ClearedCallTaskText(number, goal, questions, context, constraints, scene)
+        number = ""; goal = ""; questions = ""; context = ""; constraints = ""; scene = ""
         return cleared
     }
 
@@ -98,16 +112,17 @@ internal class CallTaskDraft {
     fun undoClear(cleared: ClearedCallTaskText): Boolean {
         if (hasContent) return false
         number = cleared.number; goal = cleared.goal; questions = cleared.questions
-        context = cleared.context; constraints = cleared.constraints
+        context = cleared.context; constraints = cleared.constraints; scene = cleared.scene
         return true
     }
 
     companion object {
         val Saver = listSaver<CallTaskDraft, String>(
             save = { draft -> listOf(draft.number, draft.goal, draft.questions, draft.context,
-                draft.constraints, draft.simOverride.orEmpty()) },
+                draft.constraints, draft.simOverride.orEmpty(), draft.scene) },
             restore = { fields ->
-                fields.takeIf { it.size == 6 }?.let {
+                // 6 项是 v30 以前存下的(没有场景类型)
+                fields.takeIf { it.size == 6 || it.size == 7 }?.let {
                     CallTaskDraft().apply {
                         number = it[0]
                         goal = it[1]
@@ -115,6 +130,7 @@ internal class CallTaskDraft {
                         context = it[3]
                         constraints = it[4]
                         simOverride = it[5].takeIf(String::isNotEmpty)
+                        scene = it.getOrNull(6).orEmpty()
                     }
                 }
             },
@@ -125,6 +141,7 @@ internal class CallTaskDraft {
 /** Text taken out by "clear draft"; lives only in memory and is never written to saved state. */
 internal class ClearedCallTaskText(
     val number: String, val goal: String, val questions: String, val context: String, val constraints: String,
+    val scene: String = "",
 ) {
     override fun toString(): String = "ClearedCallTaskText(redacted)"
 }
@@ -144,6 +161,8 @@ internal fun CallTaskScreen(
     voiceSummary: String,
     onVoiceProfiles: () -> Unit,
     voiceBriefing: VoiceBriefingLauncher? = null,
+    /** Mika Dev:场景模板选择里「管理模板」去电话设置 › 通话人设 › 场景模板。 */
+    onTemplates: () -> Unit = {},
 ) {
     var showSims by rememberSaveable { mutableStateOf(false) }
     var review by remember { mutableStateOf<CallTaskSubmission?>(null) }
@@ -167,8 +186,8 @@ internal fun CallTaskScreen(
     val preferred = state.simOptions.firstOrNull { it.id == config.defaultOutgoingSimId }
     val sim = CallPolicy.chooseOutgoingSim(state.simOptions, draft.simOverride, config.defaultOutgoingSimId)
     val missingSim = stringResource(R.string.calls_task_pick_sim)
-    val brief = remember(draft.goal, questions, draft.context, draft.constraints) {
-        runCatching { CallTaskBrief(draft.goal, questions, draft.context, draft.constraints).validatedSnapshot() }.getOrNull()
+    val brief = remember(draft.goal, questions, draft.context, draft.constraints, draft.scene) {
+        runCatching { CallTaskBrief(draft.goal, questions, draft.context, draft.constraints, draft.scene).validatedSnapshot() }.getOrNull()
     }
 
     feedback?.let { CallFeedback(it) }
@@ -190,6 +209,9 @@ internal fun CallTaskScreen(
         CallFieldRow(MikaIcons.Doc, draft.goal, { draft.goal = it }, stringResource(R.string.calls_task_goal_example),
             editable, "call-task-goal", minLines = if (draft.goal.isEmpty()) 2 else 1, maxLines = 6,
             error = if (goalLength > maxGoal) stringResource(R.string.calls_task_limit, goalLength, maxGoal) else null)
+        // Mika Dev:选场景模板,把任务填进上面的目标(可以再改),场景类型随之带上
+        Hairline()
+        CallTemplatePickerRow(draft, editable, onTemplates)
     }
 
     val hasAnyContent = draft.hasContent || pendingQuestion.isNotBlank()
@@ -551,6 +573,7 @@ private fun CallTaskReviewDialog(submission: CallTaskSubmission, canDial: Boolea
                 }
                 if (submission.brief.context.isNotBlank()) TaskReviewField(stringResource(R.string.calls_task_context), submission.brief.context)
                 if (submission.brief.constraints.isNotBlank()) TaskReviewField(stringResource(R.string.calls_task_constraints), submission.brief.constraints)
+                if (submission.brief.scene.isNotBlank()) TaskReviewField("场景类型", sceneTypeLabel(submission.brief.scene))
                 if (canDial) {
                     for (mode in listOf(false, true)) {
                         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)

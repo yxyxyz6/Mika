@@ -27,6 +27,15 @@ data class VideoCapabilities(
     val supportsFirstFrame: Boolean = true,
     val firstFrameKeepsAspect: Boolean = false,
     val supportsAudio: Boolean = false,
+    /** Mika Dev:只接受这几个时长(秒);为空时 [durations] 范围内都行。 */
+    val durationChoices: List<Int> = emptyList(),
+    /** Mika Dev:画风预设 ID(style_preset);为空表示不支持。 */
+    val styles: List<String> = emptyList(),
+    /** Mika Dev:运镜/转场预设 ID(skill_preset);为空表示不支持。 */
+    val skills: List<String> = emptyList(),
+    /** Mika Dev:支持尾帧、参考图(最多几张)。 */
+    val supportsLastFrame: Boolean = false,
+    val maxReferenceImages: Int = 0,
 )
 
 /** 一次生成请求;参考图由 App 侧从工作区读成字节,核心只负责发。 */
@@ -37,6 +46,13 @@ data class VideoRequest(
     val resolution: String,
     val firstFrame: ByteArray? = null,
     val firstFrameMime: String? = null,
+    val style: String? = null,
+    val customStyle: String? = null,
+    val skill: String? = null,
+    val customSkill: String? = null,
+    val lastFrame: ByteArray? = null,
+    val lastFrameMime: String? = null,
+    val references: List<Pair<ByteArray, String>> = emptyList(),
 )
 
 /** 生成结果:要么是内联字节,要么是一个会过期的下载地址(调用方必须立即下载)。 */

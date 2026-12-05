@@ -39,6 +39,7 @@ class AndroidVideoGenerationPort(
     private val http: OkHttpClient,
     private val onProgress: suspend (VideoJobStage) -> Unit = {},
     private val onGenerated: (com.wangzan101.mika.core.agent.GeneratedVideo) -> Unit = {},
+    override val defaults: String? = null,
 ) : VideoGenerationPort {
     override val modelName: String get() = model.name
     override val capabilities: VideoCapabilities get() = model.capabilities
@@ -47,8 +48,14 @@ class AndroidVideoGenerationPort(
 
     override suspend fun generate(request: VideoGenerationRequest, onStage: suspend (VideoJobStage) -> Unit): VideoTake {
         val first = request.firstFramePath?.let { firstFrame(it) }
+        val last = request.lastFramePath?.let { firstFrame(it) }
+        val refs = request.referencePaths.map { firstFrame(it) }
         val output = model.generate(
-            VideoRequest(request.prompt, request.durationSec, request.aspect, request.resolution, first?.first, first?.second),
+            VideoRequest(
+                request.prompt, request.durationSec, request.aspect, request.resolution, first?.first, first?.second,
+                style = request.style, customStyle = request.customStyle, skill = request.skill, customSkill = request.customSkill,
+                lastFrame = last?.first, lastFrameMime = last?.second, references = refs,
+            ),
         ) { stage ->
             onStage(stage)
             onProgress(stage)

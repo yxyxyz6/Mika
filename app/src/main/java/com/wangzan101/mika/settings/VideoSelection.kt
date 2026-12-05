@@ -38,7 +38,7 @@ object VideoProviders {
 
     /** 能生成视频的服务商模板的名字(添加服务商时选它们):设置页在一家都没有时提示用户。 */
     fun presetLabels(): List<String> =
-        ProviderPresets.all.filter { VideoBackends.forBaseUrl(it.baseUrl) != null }.map { it.label }.distinct()
+        ProviderPresets.all.filter { com.wangzan101.mika.core.model.ArkSeedance.serves(it.baseUrl) }.map { it.label }.distinct()
 
     fun resolve(choice: VideoChoice?, providers: List<Provider>): VideoSelection {
         choice ?: return VideoSelection.None

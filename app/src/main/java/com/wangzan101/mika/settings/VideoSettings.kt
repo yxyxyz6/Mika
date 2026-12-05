@@ -34,6 +34,10 @@ data class VideoSettingsState(
     val durationSec: Int = 5,
     val aspect: String = "16:9",
     val resolution: String = "720p",
+    /** Mika Dev:默认画风(style_preset),null 不指定。 */
+    val style: String? = null,
+    /** Mika Dev:备用服务商/模型,主的提交失败时按顺序自动换。 */
+    val backups: List<VideoChoice> = emptyList(),
 ) {
     companion object {
         const val DEFAULT_MAX_PER_TASK = 1
@@ -51,6 +55,14 @@ class VideoSettings(private val prefs: SharedPreferences) {
     fun setDurationSec(n: Int) = update { copy(durationSec = n.coerceIn(1, 60)) }
     fun setAspect(a: String) = update { copy(aspect = a) }
     fun setResolution(r: String) = update { copy(resolution = r) }
+    fun setStyle(s: String?) = update { copy(style = s) }
+    fun addBackup(c: VideoChoice) = update { copy(backups = backups + c) }
+    fun moveBackup(from: Int, to: Int) = update {
+        if (from !in backups.indices || to !in backups.indices) this
+        else copy(backups = backups.toMutableList().apply { add(to, removeAt(from)) })
+    }
+    fun removeBackup(index: Int) = update { copy(backups = backups.filterIndexed { i, _ -> i != index }) }
+    fun updateBackup(index: Int, c: VideoChoice) = update { copy(backups = backups.mapIndexed { i, o -> if (i == index) c else o }) }
 
     private fun update(block: VideoSettingsState.() -> VideoSettingsState) {
         val next = _state.value.block()
@@ -69,6 +81,12 @@ class VideoSettings(private val prefs: SharedPreferences) {
         put("durationSec", state.durationSec)
         put("aspect", state.aspect)
         put("resolution", state.resolution)
+        state.style?.let { put("style", it) }
+        put("backups", kotlinx.serialization.json.buildJsonArray {
+            state.backups.forEach { b ->
+                add(buildJsonObject { put("providerId", b.providerId); put("model", b.model); put("protocol", b.backendId) })
+            }
+        })
         state.choice?.let { c ->
             put("providerId", c.providerId)
             put("model", c.model)
@@ -92,6 +110,13 @@ class VideoSettings(private val prefs: SharedPreferences) {
             durationSec = ((obj["durationSec"] as? JsonPrimitive)?.intOrNull ?: 5).coerceIn(1, 60),
             aspect = (obj["aspect"] as? JsonPrimitive)?.contentOrNull ?: "16:9",
             resolution = (obj["resolution"] as? JsonPrimitive)?.contentOrNull ?: "720p",
+            style = (obj["style"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() },
+            backups = (obj["backups"] as? kotlinx.serialization.json.JsonArray).orEmpty().mapNotNull { e ->
+                val o = e as? JsonObject ?: return@mapNotNull null
+                val pid = (o["providerId"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+                val bid = (o["protocol"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+                VideoChoice(pid, (o["model"] as? JsonPrimitive)?.contentOrNull.orEmpty(), bid)
+            },
         )
     }
 

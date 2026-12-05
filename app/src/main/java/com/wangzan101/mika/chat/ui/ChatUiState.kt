@@ -190,7 +190,17 @@ fun liveLine(ex: Exchange): String? {
         else -> Unit
     }
     if (ex.waitingForModel) return tr(R.string.chat_working)
-    return ex.line.ifEmpty { null } ?: ex.steps.lastOrNull()?.text
+    val l = ex.line.ifEmpty { null } ?: ex.steps.lastOrNull()?.text
+    return l?.let { mediaWaitHint(it) } ?: l
+}
+
+/** Mika Dev:生成图片/视频时把实际要等多久写在进度行里(参考工作台:等待预期写实,别让人以为卡住)。 */
+private fun mediaWaitHint(line: String): String? = when {
+    line.startsWith("生成视频") || line.startsWith(tr(R.string.tool_video_generate)) ->
+        "$line · 视频一般要 1–5 分钟,可以先做别的,好了直接显示"
+    line.startsWith("生成图片") || line.startsWith("修改图片") ->
+        "$line · 一般 20 秒到 2 分钟"
+    else -> null
 }
 
 /** 插话下面那行小字;还没有去向时不写。[paused] 时任务正等着用户处理,说明这句要等继续后才生效。 */

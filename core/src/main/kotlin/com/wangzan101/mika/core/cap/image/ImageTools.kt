@@ -4,6 +4,7 @@ import com.wangzan101.mika.core.action.ActionRisk
 import com.wangzan101.mika.core.action.Risk as ApprovalRisk
 import com.wangzan101.mika.core.safety.gate.ConfirmationRequest
 import com.wangzan101.mika.core.model.ImageAspect
+import com.wangzan101.mika.core.model.ImageCapabilities
 import com.wangzan101.mika.core.model.ImageError
 import com.wangzan101.mika.core.model.ImageRequest
 import com.wangzan101.mika.core.model.ModelError
@@ -46,8 +47,8 @@ internal object ImageGenerate : AgentTool {
         Prompts.tool("image_generate"),
         mapOf(
             "prompt" to str("What the image should show, 1-4000 characters."),
-            "aspect" to str("Aspect ratio the model should produce: ${aspects()}.", ImageAspect.entries.map { it.wire }),
-            "count" to int("How many images to make, 1-4 (default 1).", 1, 4),
+            "aspect" to str("Aspect ratio only if the user named one: ${aspects()}. Omit to use the default.", ImageAspect.entries.map { it.wire }),
+            "count" to int("How many images, only if the user said; omit for 1.", 1, 4),
             "name" to str("Optional file name to suggest, without a path."),
         ), listOf("prompt"))
 
@@ -58,7 +59,9 @@ internal object ImageGenerate : AgentTool {
         val cap = ctx[ImageCapability.KEY] ?: return fail("image_unavailable", "No image model is configured.")
         val port = cap.port ?: return fail("image_unavailable", "No image model is configured.")
         val prompt = a.str("prompt", max = 4000)!!.trim()
-        val aspect = aspectOf(a.str("aspect"))
+        // Mika Dev:形状和张数不在后台定死,没给就让模型去问用户
+        // Mika Dev:没说比例/张数就用默认(3:4 优先,1 张),不再问
+        val aspect = a.str("aspect")?.let { aspectOf(it) } ?: defaultAspect(port.capabilities)
         val count = a.int("count", 1, 4) ?: 1
         if (count > port.capabilities.maxCount) throw ArgError("count", "this model makes at most ${port.capabilities.maxCount} images per call")
         if (aspect !in port.capabilities.aspects) throw ArgError("aspect", "this model does not support ${aspect.wire}")
@@ -107,8 +110,8 @@ internal object ImageEdit : AgentTool {
         mapOf(
             "paths" to strArray("1-4 workspace image paths to edit, e.g. /workspace/inbox/photo.jpg.", 4),
             "prompt" to str("How the image should change, 1-4000 characters."),
-            "aspect" to str("Aspect ratio the model should produce: ${aspects()}.", ImageAspect.entries.map { it.wire }),
-            "count" to int("How many images to make, 1-4 (default 1).", 1, 4),
+            "aspect" to str("Aspect ratio only if the user named one: ${aspects()}. Omit to use the default.", ImageAspect.entries.map { it.wire }),
+            "count" to int("How many images, only if the user said; omit for 1.", 1, 4),
             "name" to str("Optional file name to suggest, without a path."),
         ), listOf("paths", "prompt"))
 
@@ -122,7 +125,9 @@ internal object ImageEdit : AgentTool {
             throw ArgError("paths", "this model takes at most ${port.capabilities.maxReferences} reference image(s)")
         }
         val prompt = a.str("prompt", max = 4000)!!.trim()
-        val aspect = aspectOf(a.str("aspect"))
+        // Mika Dev:形状和张数不在后台定死,没给就让模型去问用户
+        // Mika Dev:没说比例/张数就用默认(3:4 优先,1 张),不再问
+        val aspect = a.str("aspect")?.let { aspectOf(it) } ?: defaultAspect(port.capabilities)
         val count = a.int("count", 1, 4) ?: 1
         if (count > port.capabilities.maxCount) throw ArgError("count", "this model makes at most ${port.capabilities.maxCount} images per call")
         if (aspect !in port.capabilities.aspects) throw ArgError("aspect", "this model does not support ${aspect.wire}")
@@ -265,3 +270,13 @@ private fun aspectOf(wire: String?): ImageAspect =
     if (wire == null) ImageAspect.Square
     else ImageAspect.entries.firstOrNull { it.wire == wire }
         ?: throw ArgError("aspect", "must be one of ${ImageAspect.entries.joinToString(" | ") { it.wire }}")
+
+/** Mika Dev:没给形状或张数时不用默认值,回一个可恢复的错误让模型先问用户。 */
+private fun askImageParams(caps: ImageCapabilities): ToolExecution = fail("image_params_needed",
+    "Nothing was generated. Shape and number of images are not fixed in the background: ask the user first " +
+        "(ask_user when available, otherwise in your reply) which aspect ratio (${caps.aspects.joinToString(" / ") { it.wire }}) " +
+        "and how many images (1-${caps.maxCount}) they want, then call again with aspect and count. " +
+        "Only choose them yourself if the user already said so or told you to decide.")
+
+private fun defaultAspect(caps: ImageCapabilities): ImageAspect =
+    caps.aspects.firstOrNull { it.wire == "3:4" } ?: caps.aspects.firstOrNull { it == ImageAspect.Portrait } ?: caps.aspects.first()

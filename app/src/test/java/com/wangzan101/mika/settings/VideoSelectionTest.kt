@@ -1,6 +1,7 @@
 package com.wangzan101.mika.settings
 
 import com.wangzan101.mika.core.model.ArkSeedance
+import com.wangzan101.mika.core.model.OpenAiVideos
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -12,10 +13,12 @@ class VideoSelectionTest {
     private val arkCodingPlan = Provider("ark-cp", "Ark Coding Plan", ProviderConfig.Kind.OpenAiCompat, "https://ark.cn-beijing.volces.com/api/coding/v3")
     private val arkHttp = Provider("ark-http", "Ark http", ProviderConfig.Kind.OpenAiCompat, "http://ark.cn-beijing.volces.com/api/v3")
 
-    @Test fun onlyProvidersThatDeclareVideoGenerationAreOffered() {
-        val offered = VideoProviders.compatible(listOf(deepseek, ark, relay, arkCodingPlan, arkHttp))
-        assertEquals(listOf("ark"), offered.map { it.provider.id })
-        assertEquals(ArkSeedance, offered.single().backend)
+    @Test fun arkUsesSeedanceAndOtherAddressesUseTheOpenAiCompatibleBackend() {
+        // 本分支:任何地址都可以按 OpenAI 兼容的 /videos 生成视频(自建 / 中转网关);方舟官方地址仍走 Seedance
+        val offered = VideoProviders.compatible(listOf(deepseek, ark, relay, arkCodingPlan, arkHttp)).associate { it.provider.id to it.backend }
+        assertEquals(ArkSeedance, offered["ark"])
+        assertEquals(OpenAiVideos, offered["relay"])
+        assertEquals(OpenAiVideos, offered["ark-http"])
     }
 
     @Test fun theArkPresetIsNamedWhenNoServiceCanGenerate() {

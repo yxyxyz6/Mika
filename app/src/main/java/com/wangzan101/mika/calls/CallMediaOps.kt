@@ -45,7 +45,16 @@ internal suspend fun CallRuntime.probeAudio(): Boolean {
 internal suspend fun CallRuntime.runAudio(w: Work, helper: IMikaShell, session: CallRealtimeSession, pushOwnerTask: Boolean = false,
                                          canCue: Boolean = true) {
     val languageTag = callLanguageTag()
-    val greeting = CallPolicy.spokenGreeting(w.config.greeting, hasTask = w.task != null, languageTag = languageTag)
+    // Mika Dev:外拨有任务时开场白用拨号前准备好的那句(最多再等 2.5 秒),再把计划器接到标准通话上
+    val outgoingTask = w.direction == CallDirection.OUTGOING && w.task != null
+    val plan = if (outgoingTask) w.plan?.let { d -> withTimeoutOrNull(2_500L) { d.await() } } else null
+    if (BuildConfig.DEBUG || plan != null || w.plan != null) Log.i("MikaPersona", "opening plan ready=${plan != null}: ${plan?.opening?.take(30)}")
+    val greeting = when {
+        plan != null && plan.opening.isNotBlank() -> plan.opening
+        outgoingTask -> CallPolicy.outgoingTaskGreeting(languageTag)
+        else -> CallPolicy.spokenGreeting(w.config.greeting, hasTask = w.task != null, languageTag = languageTag)
+    }
+    if (w.persona) (session as? com.wangzan101.mika.voice.cascade.CascadeVoiceSession)?.attachPersona(w.planner, w.plan, persona = true)
     val notification = app.getString(
         if (greeting.isBlank()) R.string.calls_notification_connected_waiting else R.string.calls_notification_connected,
     )
@@ -57,6 +66,8 @@ internal suspend fun CallRuntime.runAudio(w: Work, helper: IMikaShell, session: 
     if (!sameActiveMuteTarget(w, target) || target.suppressed || shell !== helper) {
         throw CallProblem("通话状态已变更，AI 未接入音频")
     }
+    if (greeting.isNotBlank()) (session as? com.wangzan101.mika.voice.cascade.CascadeVoiceSession)?.prefetchSpeech(greeting)
+    if (BuildConfig.DEBUG) Log.i("MikaStage", "runAudio +${SystemClock.elapsedRealtime() - w.activeElapsed}ms since ACTIVE")
     w.mediaStage = MediaStage.MUTE_ACQUIRE
     val mute = acquireTelecomMute(w, target, helper)
     if (!sameActiveMuteTarget(w, target) || target.suppressed || shell !== helper ||
@@ -64,6 +75,7 @@ internal suspend fun CallRuntime.runAudio(w: Work, helper: IMikaShell, session: 
         throw CallProblem("通话状态或静音已变更，AI 未接入音频")
     }
     w.mediaStage = MediaStage.SHELL_OPEN
+    if (BuildConfig.DEBUG) Log.i("MikaStage", "shell open +${SystemClock.elapsedRealtime() - w.activeElapsed}ms since ACTIVE")
     w.audioHelper = helper
     val audioAccount = target.call.details?.accountHandle
     val channel = awaitCallAudioOpen(
@@ -81,6 +93,7 @@ internal suspend fun CallRuntime.runAudio(w: Work, helper: IMikaShell, session: 
         withContext(NonCancellable + Dispatchers.IO) {
             val result = helper.openCallAudio(w.config.audioMode.wire, w.audioOwner)
             if (result?.getBoolean("ready") != true) {
+                if (BuildConfig.DEBUG) Log.i("MikaStage", "open rejected: ${result?.getString("errorCode")} ${result?.getString("reason")}")
                 if (result?.getString("errorCode") == "cellular_audio_not_ready") return@withContext null
                 throw CallProblem(result?.getString("reason")?.take(160)?.takeIf { it.isNotBlank() } ?: "此设备未建立双向电话音频")
             }
@@ -110,6 +123,7 @@ internal suspend fun CallRuntime.runAudio(w: Work, helper: IMikaShell, session: 
     val remaining = w.config.maxCallSeconds.takeIf { it > 0 }
         ?.let { (it * 1_000L - (SystemClock.elapsedRealtime() - w.activeElapsed)).coerceAtLeast(1) }
     w.mediaStage = MediaStage.PCM_BRIDGE
+    if (BuildConfig.DEBUG) Log.i("MikaStage", "bridge +${SystemClock.elapsedRealtime() - w.activeElapsed}ms since ACTIVE")
     // 电话前台:只能请示主人;主人的回复和任务状态只当提示交给模型转述,不原样念给对方;
     // 到挂断还没交给模型的回复记进通话记录(回调可能来自别的线程,回主线程写)
     val desk = PhoneDesk(
@@ -396,7 +410,7 @@ internal fun CallRuntime.debugMediaException(w: Work, error: Throwable) {
     if (!BuildConfig.DEBUG || w.mediaDiagnosticCount >= MAX_MEDIA_DIAGNOSTICS) return
     w.mediaDiagnosticCount++
     val type = error.javaClass.simpleName.take(64).ifBlank { "Exception" }
-    if (BuildConfig.DEBUG) Log.d("MikaCallMedia", "stage=${w.mediaStage.name} exception=$type")
+    if (BuildConfig.DEBUG) Log.d("MikaCallMedia", "stage=${w.mediaStage.name} exception=$type msg=${error.message} cause=${error.cause}", error)
 }
 
 /** Never spend the outgoing ringing interval with an unattended cloud session. */

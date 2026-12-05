@@ -17,7 +17,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -28,43 +27,59 @@ import java.net.NoRouteToHostException
 import java.net.UnknownHostException
 
 /**
- * OpenAI 的视频接口(`POST /v1/videos`,Sora 2 同款),以及照它实现的兼容网关。依据 OpenAI 文档(Video generation / Videos API):
- * - 提交:`model`、`prompt`、`seconds`("4" / "8" / "12")、`size`(宽x高:720x1280、1280x720;sora-2-pro 另有 1024x1792、1792x1024);
- *   带首帧时用 multipart,文件放 `input_reference`(图要和 size 同尺寸,服务商不合就拒,Mika 不裁)。
- * - 轮询 `GET /videos/{id}`:queued / in_progress / completed / failed;完成后 `GET /videos/{id}/content` 取 MP4。放弃时 `DELETE /videos/{id}`。
- * 认地址:OpenAI 官方 `https://api.openai.com/v1`,以及路径以 `/v1` 结尾的 https 地址(常见的 OpenAI 兼容网关写法)。
- * 方舟的官方地址排在前面,仍走 [ArkSeedance];明文 http 不认。
+ * OpenAI 兼容的视频接口(`/videos`,Sora 同款),任何地址都认,给自建 / 中转网关用(Mika Dev 自加)。
+ * 登记在 [VideoBackends.all] 里排在官方协议后面:火山方舟的官方地址仍走 [ArkSeedance]。
  */
 object OpenAiVideos : VideoBackend {
     override val id = "openai-videos"
     override val modelHint = "sora-2"
 
-    /** 文档只收这三个时长;工具给的秒数按最近的一档发。 */
-    internal val SECONDS = listOf(4, 8, 12)
-
     override fun serves(baseUrl: String): Boolean {
         val url = baseUrl.trim().toHttpUrlOrNull() ?: return false
-        if (!url.isHttps) return false
-        return url.host == "api.openai.com" || url.encodedPath.trimEnd('/').endsWith("/v1")
+        return url.scheme == "https" || url.scheme == "http"
     }
 
+    // Mika Dev:按用户网关文档(2026-12-04):时长 5/8/10(基础模型),20-60 为多段拼接模型;仅 720p;比例 5 种;画风/运镜预设
     override fun capabilities(model: String): VideoCapabilities = VideoCapabilities(
-        durations = SECONDS.first()..SECONDS.last(),
-        aspects = setOf("16:9", "9:16"),
-        resolutions = if ("pro" in model.trim().lowercase()) setOf("720p", "1080p") else setOf("720p"),
+        durations = 5..60,
+        aspects = setOf("16:9", "9:16", "1:1", "4:3", "3:4"),
+        resolutions = setOf("720p"),
         supportsFirstFrame = true,
         firstFrameKeepsAspect = false,
-        supportsAudio = false,
+        supportsAudio = true,
+        durationChoices = durationChoices(model),
+        styles = STYLES,
+        skills = SKILLS,
+        supportsLastFrame = true,
+        maxReferenceImages = 4,
     )
 
-    /** 最近的一档时长;一样近取长的。 */
-    internal fun seconds(requested: Int): Int = SECONDS.minByOrNull { kotlin.math.abs(it - requested) * 2 - (if (it > requested) 1 else 0) }!!
+    /** 模型框可填多个 ID(逗号分隔):第一个是基础模型(5/8/10 秒),其余按 ID 里的秒数(如 xxx-20s)对应长视频。 */
+    internal fun models(model: String): List<String> = model.split(',', '，', ' ', '\n').map { it.trim() }.filter { it.isNotEmpty() }
 
-    /** 「1080p」只对 pro 有,对应文档里的 1792x1024 / 1024x1792。 */
-    internal fun size(aspect: String, resolution: String): String {
-        val portrait = aspect == "9:16"
-        return if (resolution == "1080p") (if (portrait) "1024x1792" else "1792x1024") else (if (portrait) "720x1280" else "1280x720")
+    internal fun longSeconds(id: String): Int? =
+        Regex("(\\d{2})\\s*(s|sec|秒)?").findAll(id).mapNotNull { it.groupValues[1].toIntOrNull() }
+            .firstOrNull { it in setOf(20, 30, 40, 50, 60) }
+
+    private fun durationChoices(model: String): List<Int> {
+        val ids = models(model)
+        val long = ids.drop(1).mapNotNull { longSeconds(it) }
+        return (listOf(5, 8, 10) + long).distinct().sorted()
     }
+
+    /** 这次时长该用哪个模型 ID。 */
+    internal fun modelFor(model: String, seconds: Int): String {
+        val ids = models(model)
+        if (seconds <= 10 || ids.size <= 1) return ids.firstOrNull().orEmpty()
+        return ids.drop(1).firstOrNull { longSeconds(it) == seconds } ?: ids.first()
+    }
+
+    val STYLES = listOf("cinematic_realistic", "2d_anime", "3d_xianxia", "american_comic", "cyberpunk_neon", "ecommerce_ugc")
+    val SKILLS = listOf(
+        "occlusion_wipe", "cut_on_action", "match_cut", "whip_pan", "dolly_zoom_oner", "over_shoulder_axis",
+        "rack_focus_mood", "action_choreography", "micro_drama_hook", "xianxia_speed_ramp", "tvc_product_hero",
+        "emotion_micro_acting", "spatial_blocking_continuity",
+    )
 
     override fun create(endpoint: VideoEndpoint): VideoModel = OpenAiVideosModel(
         endpoint.baseUrl, endpoint.apiKey, endpoint.model, capabilities(endpoint.model), endpoint.http, endpoint.headers,
@@ -72,8 +87,9 @@ object OpenAiVideos : VideoBackend {
 }
 
 /**
+ * POST `/videos` 提交(无首帧发 JSON,有首帧发 multipart 带 `input_reference`);GET `/videos/{id}` 轮询,
+ * 状态 queued / in_progress / completed / failed;完成后优先用返回里的链接(url / video_url),没有就 GET `/videos/{id}/content` 取字节。
  * 计费安全照 [ArkSeedanceModel]:提交不自动重发,断线抛 [VideoModelError.Unconfirmed];放弃时尽力 DELETE。
- * 完成后返回里带链接(部分网关给 url / video_url)且不在同一主机时直接交给调用方下载,否则带 Key 取 `/videos/{id}/content`。
  */
 class OpenAiVideosModel(
     baseUrl: String,
@@ -93,8 +109,7 @@ class OpenAiVideosModel(
 
     override suspend fun generate(request: VideoRequest, onProgress: suspend (VideoJobStage) -> Unit): VideoOutput {
         if (request.prompt.isBlank()) throw VideoModelError.Unsupported("prompt is empty")
-        val seconds = OpenAiVideos.seconds(request.durationSec)
-        val jobId = submit(request, seconds)
+        val jobId = submit(request)
         val done = try {
             onProgress(VideoJobStage.Submitted)
             withTimeoutOrNull(timeoutMs) { poll(jobId, onProgress) }
@@ -108,44 +123,66 @@ class OpenAiVideosModel(
             abandon(jobId)
             throw VideoModelError.Timeout("video job did not finish within ${timeoutMs / 60_000} minutes")
         }
-        val durationMs = seconds * 1000L
+        val durationMs = request.durationSec.toLong() * 1000L
         val link = done.url?.let { absolute(it) }
-        if (link != null && link.host != root.toHttpUrlOrNull()?.host) return VideoOutput(url = link.toString(), jobId = jobId, durationMs = durationMs)
-        // 同一网关的链接可能要鉴权:带 Key 自己下
+        val rootUrl = root.toHttpUrlOrNull()
+        if (link != null && link.host != rootUrl?.host) return VideoOutput(url = link.toString(), jobId = jobId, durationMs = durationMs)
+        // 同一网关的链接(含 /v1/media/xxx.mp4 这种相对地址)可能要鉴权:带 Key 自己下
         return VideoOutput(bytes = download(link?.toString() ?: "$root/videos/$jobId/content"), jobId = jobId, durationMs = durationMs)
     }
 
-    private suspend fun submit(request: VideoRequest, seconds: Int): String {
-        val size = OpenAiVideos.size(request.aspect, request.resolution)
-        val first = request.firstFrame
-        val body = if (first == null) buildJsonObject {
-            put("model", model)
-            put("prompt", request.prompt)
-            put("seconds", seconds.toString())
-            put("size", size)
-        }.toString().toRequestBody(jsonType) else {
-            val mime = (request.firstFrameMime ?: "image/jpeg").lowercase()
-            val ext = when (mime) { "image/png" -> "png"; "image/webp" -> "webp"; else -> "jpg" }
-            MultipartBody.Builder().setType(MultipartBody.FORM)
-                .addFormDataPart("model", model)
-                .addFormDataPart("prompt", request.prompt)
-                .addFormDataPart("seconds", seconds.toString())
-                .addFormDataPart("size", size)
-                .addFormDataPart("input_reference", "first_frame.$ext", first.toRequestBody(mime.toMediaType()))
-                .build()
+    private fun size(request: VideoRequest): String {
+        val short = when (request.resolution) { "480p" -> 480; "1080p" -> 1080; else -> 720 }
+        val long = short * 16 / 9
+        return when (request.aspect) {
+            "9:16" -> "${short}x$long"
+            "1:1" -> "${short}x$short"
+            else -> "${long}x$short"
         }
+    }
+
+    private suspend fun submit(request: VideoRequest): String {
+        // 先按「比例式」网关发(size=16:9、duration 数字,部分中转网关这样收);服务商以 400/422 拒收参数(任务没建)时,再按 OpenAI 的 宽x高 发一次
+        val first = post(request, ratioStyle = true)
+        val r = if (first.status == 400 || first.status == 422) post(request, ratioStyle = false) else first
+        if (r.status !in 200..299) throw ModelHttp.openAiError(r.status, r.retryAfter, r.body, model)
+        val o = parse(r.body)
+        return str(o, "id") ?: str(o, "task_id") ?: (o["data"] as? JsonObject)?.let { str(it, "id") ?: str(it, "task_id") }
+            ?: throw VideoModelError.BadResponse("no video id")
+    }
+
+    private fun dataUrl(bytes: ByteArray, mime: String): String =
+        "data:$mime;base64," + java.util.Base64.getEncoder().encodeToString(bytes)
+
+    private suspend fun post(request: VideoRequest, ratioStyle: Boolean): RawResponse {
+        // Mika Dev 第15版:按网关新格式发 JSON:seconds 字符串 + aspect_ratio(不再把 size 写成 16:9,那样比例会错);
+        // 首帧/尾帧/参考图用 data URL;被 400/422 拒时退回 OpenAI 原生:seconds + size=宽x高
+        val useModel = OpenAiVideos.modelFor(model, request.durationSec)
+        val body = buildJsonObject {
+            if (useModel.isNotBlank()) put("model", useModel)
+            put("prompt", request.prompt)
+            put("seconds", request.durationSec.toString())
+            if (ratioStyle) {
+                put("aspect_ratio", request.aspect)
+                request.style?.let { put("style_preset", it) }
+                request.customStyle?.let { put("custom_style", it) }
+                request.skill?.let { put("skill_preset", it) }
+                request.customSkill?.let { put("custom_skill", it) }
+            } else put("size", size(request))
+            request.firstFrame?.let { put("image", dataUrl(it, (request.firstFrameMime ?: "image/jpeg").lowercase())) }
+            request.lastFrame?.let { put("last_frame", dataUrl(it, (request.lastFrameMime ?: "image/jpeg").lowercase())) }
+            if (request.references.isNotEmpty()) put("reference_images", kotlinx.serialization.json.JsonArray(
+                request.references.map { (b, m) -> JsonPrimitive(dataUrl(b, m.lowercase())) }))
+        }.toString().toRequestBody(jsonType)
         val req = Request.Builder().url("$root/videos").withHeaders(headers)
             .headerOrReject("Authorization", "Bearer $apiKey").post(body).build()
-        val r = try {
+        return try {
             HttpSupport.execute(submitHttp, req)
         } catch (e: ModelError.Network) {
             val c = e.cause
             if (c is UnknownHostException || c is ConnectException || c is NoRouteToHostException) throw e
             throw VideoModelError.Unconfirmed(e)
         }
-        if (r.status !in 200..299) throw ModelHttp.openAiError(r.status, r.retryAfter, r.body, model)
-        val o = parse(r.body)
-        return str(o, "id") ?: throw VideoModelError.BadResponse("no video id")
     }
 
     private class Done(val url: String?)

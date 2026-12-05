@@ -25,6 +25,8 @@ import com.wangzan101.mika.settings.ImageProtocol
 import com.wangzan101.mika.settings.ProviderConfig
 import com.wangzan101.mika.settings.ProviderStore
 import com.wangzan101.mika.settings.imageModel
+import com.wangzan101.mika.ui.components.ButtonKind
+import com.wangzan101.mika.ui.components.ButtonSize
 import com.wangzan101.mika.ui.components.FooterNote
 import com.wangzan101.mika.ui.components.GroupCard
 import com.wangzan101.mika.ui.components.GroupLabel
@@ -62,49 +64,26 @@ fun ImageModelScreen(store: ProviderStore, onBack: () -> Unit) {
             )
         }
 
-        GroupLabel(tr(R.string.image_provider), Modifier.padding(top = 12.dp))
         if (eligibleProviders.isEmpty()) {
             FooterNote(tr(R.string.image_no_providers))
         } else {
-            GroupCard {
-                eligibleProviders.forEachIndexed { i, p ->
-                    RadioRow(
-                        ModelsCopy.providerName(p), selected = choice?.providerId == p.id, first = i == 0,
-                        subtitle = p.baseUrl,
-                        onClick = {
-                            val protocol = if (p.kind == ProviderConfig.Kind.Gemini) ImageProtocol.GeminiImage else ImageProtocol.OpenAiImages
-                            settings.setChoice(ImageChoice(p.id, model, protocol))
-                            test = null
-                        },
-                    )
-                }
-            }
-        }
-
-        choice?.let { choice ->
-            GroupCard {
-                InputRow(
-                    tr(R.string.image_model_name), model,
-                    onChange = {
-                        model = it
-                        settings.setChoice(choice.copy(model = it))
-                        test = null
-                    },
-                    placeholder = "gpt-image-1 / gemini-3-pro-image-preview", first = true,
-                )
-            }
-            GroupLabel(tr(R.string.image_protocol))
-            GroupCard {
-                RadioRow(
-                    tr(R.string.image_protocol_openai), choice.protocol == ImageProtocol.OpenAiImages, first = true,
-                    onClick = { settings.setChoice(choice.copy(protocol = ImageProtocol.OpenAiImages)); test = null },
-                )
-                RadioRow(
-                    tr(R.string.image_protocol_gemini), choice.protocol == ImageProtocol.GeminiImage,
-                    onClick = { settings.setChoice(choice.copy(protocol = ImageProtocol.GeminiImage)); test = null },
-                )
-            }
-            GroupCard {
+            fun protoOf(p: com.wangzan101.mika.settings.Provider) =
+                if (p.kind == ProviderConfig.Kind.Gemini) ImageProtocol.GeminiImage else ImageProtocol.OpenAiImages
+            MediaModelSection(
+                store, eligibleProviders,
+                primary = choice?.let { MediaPick(it.providerId, it.model) },
+                backups = state.backups.map { MediaPick(it.providerId, it.model) },
+                kindLabel = "图片模型",
+                prefer = { id -> listOf("image", "dall", "flux", "banana", "imagen", "seedream", "kolors", "midjourney").any { k -> id.contains(k, true) } },
+                onSetPrimary = { p, m -> model = m; settings.setChoice(ImageChoice(p.id, m, protoOf(p))); test = null },
+                onSetBackup = { slot, p, m ->
+                    val c = ImageChoice(p.id, m, protoOf(p))
+                    if (slot >= state.backups.size) settings.addBackup(c) else settings.updateBackup(slot, c)
+                },
+                onRemoveBackup = settings::removeBackup,
+                onMoveBackup = settings::moveBackup,
+            )
+            if (choice != null) GroupCard {
                 ListRow(
                     null, tr(R.string.image_supports_edit), first = true,
                     trailing = { MikaSwitch(state.supportsEdit, settings::setSupportsEdit) },

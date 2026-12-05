@@ -19,6 +19,12 @@ class VideoGenerationRequest(
     val aspect: String,
     val resolution: String,
     val firstFramePath: String? = null,
+    val style: String? = null,
+    val customStyle: String? = null,
+    val skill: String? = null,
+    val customSkill: String? = null,
+    val lastFramePath: String? = null,
+    val referencePaths: List<String> = emptyList(),
 )
 
 /**
@@ -28,6 +34,9 @@ class VideoGenerationRequest(
 interface VideoGenerationPort {
     val modelName: String
     val capabilities: VideoCapabilities
+
+    /** Mika Dev:设置里的默认参数(给用户问询时当默认选项);null 没设。 */
+    val defaults: String? get() = null
 
     /**
      * 提交、等到可下载、存进工作区。失败抛 ModelError/VideoModelError/VideoError。

@@ -497,7 +497,12 @@ class TaskRun(
         val choice = state.choice
         if (!state.enabled || choice == null || provenance.origin != RunOrigin.Ui) null
         else imageSettings.capabilities()?.let { caps ->
-            com.wangzan101.mika.settings.ProviderStore.get(service).imageModel(choice, caps)?.let { model ->
+            val store = com.wangzan101.mika.settings.ProviderStore.get(service)
+            // Mika Dev:主的加上备用的,失败时按顺序自动换服务商
+            val models = (listOf(choice to caps) + state.backups.filter { it.model.isNotBlank() }.map { it to imageSettings.capabilitiesFor(it) })
+                .mapNotNull { (c, k) -> store.imageModel(c, k) }
+            models.takeIf { it.isNotEmpty() }?.let { list ->
+                val model = if (list.size == 1) list.first() else com.wangzan101.mika.settings.FallbackImageModel(list)
                 com.wangzan101.mika.media.AndroidImagePort(service, conversationId, model, caps, onGenerated = runState::addPhoto, onSaved = runState::addSaved)
             }
         }
@@ -559,13 +564,28 @@ class TaskRun(
     internal val videoGenerationPort by lazy {
         val state = videoSettings.state.value
         if (!state.enabled || provenance.origin != RunOrigin.Ui) null
-        else com.wangzan101.mika.settings.ProviderStore.get(service).videoModel(state.choice)?.let { model ->
-            com.wangzan101.mika.media.AndroidVideoGenerationPort(
-                service, conversationId, model,
-                com.wangzan101.mika.settings.ProviderStore.modelHttp,
-                onProgress = { stage -> statusNote(tr(videoStageText(stage))) },
-                onGenerated = ::addVideo,
-            )
+        else {
+            val store = com.wangzan101.mika.settings.ProviderStore.get(service)
+            // Mika Dev:主的加上备用的;提交失败时按顺序自动换服务商
+            val list = (listOf(state.choice) + state.backups).mapNotNull { store.videoModel(it) }
+            list.takeIf { it.isNotEmpty() }?.let { models ->
+                val model = if (models.size == 1) models.first() else com.wangzan101.mika.settings.FallbackVideoModel(models)
+                val defaults = buildString {
+                    val caps = model.capabilities
+                    val dur = if (caps.durationChoices.isNotEmpty()) state.durationSec.takeIf { it in caps.durationChoices } ?: caps.durationChoices.first()
+                        else state.durationSec.coerceIn(caps.durations.first, caps.durations.last)
+                    append("${dur}s, ${state.aspect.takeIf { it in caps.aspects } ?: caps.aspects.first()}")
+                    if (caps.resolutions.size > 1) append(", ${state.resolution.takeIf { it in caps.resolutions } ?: caps.resolutions.first()}")
+                    state.style?.let { append(", style $it") }
+                }
+                com.wangzan101.mika.media.AndroidVideoGenerationPort(
+                    service, conversationId, model,
+                    com.wangzan101.mika.settings.ProviderStore.modelHttp,
+                    onProgress = { stage -> statusNote(tr(videoStageText(stage))) },
+                    onGenerated = ::addVideo,
+                    defaults = defaults,
+                )
+            }
         }
     }
 

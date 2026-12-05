@@ -1,0 +1,299 @@
+package com.wangzan101.mika.calls.persona
+
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+
+/** 响铃时准备好的整通电话台词(测试页 do_prep 的结果)。 */
+data class CallPlan(
+    val opening: String,
+    val purpose: String,
+    val branches: List<PlanLine>,
+    /** 常驻问答 + 通用电话句,整通电话都在。 */
+    val faq: List<PlanLine>,
+    val facts: Map<String, String>,
+    val ack: String,
+    val fillQ: String,
+    val fillS: String,
+    val scene: String?,
+    val emergency: Boolean,
+) {
+    /** 要预合成的所有句子。 */
+    fun texts(branches: List<PlanLine> = this.branches): List<String> =
+        (listOf(purpose, "嗯，好的。", ack, fillQ, fillS) + branches.map { it.say } + faq.map { it.say }).filter { it.isNotBlank() }.distinct()
+}
+
+/** 对方一句话之后怎么办(测试页 do_turn 的结果,现想那一步由通话主模型做)。 */
+sealed interface TurnDecision {
+    /** 对方只是应了一声:不出声。 */
+    data object Quiet : TurnDecision
+    /** 直接播预合成的话;[ack] 先应一声(确认+问句时)。 */
+    data class Say(val say: String, val ack: String?, val source: String, val id: String?, val end: Boolean, val hold: Boolean,
+                   val probability: Double?) : TurnDecision
+    /** 选不中:先垫 [filler] 再让模型现想;[effort] 现想该用的思考档位。 */
+    data class Live(val filler: String, val effort: String, val reason: String?) : TurnDecision
+}
+
+data class Said(val us: Boolean, val text: String)
+
+/**
+ * Mika Dev:把测试页 server.py 的预合成 + Jev 选播流程搬到手机。只管「说什么」,不碰音频:
+ * 场景由调用方给([scene]:套了模板就是模板的场景类型,否则按任务文字猜的);
+ * [chat] 调思考模型(系统提示、用户内容、思考档位)返回文字;[jev] 调 Jev(状态、说明、选项)返回 (选中 id, 概率)。
+ */
+class CallPlanner(
+    val task: String,
+    /** 场景(见 [PersonaCalls.scene]):决定必问清单和紧急规则。 */
+    val scene: String?,
+    val card: PersonaCard,
+    val fishTags: Boolean,
+    val threshold: Double,
+    private val baseEffort: String,
+    private val chat: suspend (system: String, user: String, effort: String) -> String?,
+    private val jev: (suspend (state: Map<String, String>, instructions: String, options: Map<String, String>) -> Pair<String, Double>?)?,
+    private val log: (String) -> Unit = {},
+) {
+    val emergency: Boolean = scene in PhoneScript.EMERGENCY
+    val owner: String = PhoneScript.ownerCall(task.substringAfter("\n机主资料：", ""))
+    private val persona: String get() = PhoneScript.personaPrompt(card, fishTags, owner)
+    private val prepEffort: String get() = if (emergency) "medium" else baseEffort
+
+    @Volatile var plan: CallPlan? = null
+        private set
+    @Volatile var branches: List<PlanLine> = emptyList()
+        private set
+    @Volatile var stage: String = "opening"
+    @Volatile var prevHold: Boolean = false
+    val transcript = java.util.Collections.synchronizedList(mutableListOf<Said>())
+
+    private val kitTexts: Set<String> get() = setOf(card.hear, card.wait, card.whoami, card.fillQ, card.fillS).filter { it.isNotBlank() }.map { PhoneScript.withOwner(it, owner) }.toSet()
+    private val ack: String get() = card.ack.ifBlank { PersonaCard.DEFAULTS[0].ack }
+    private val fillQ: String get() = card.fillQ.ifBlank { PersonaCard.DEFAULTS[0].fillQ }
+    private val fillS: String get() = card.fillS.ifBlank { PersonaCard.DEFAULTS[0].fillS }
+
+    // ---- 响铃时:开场、来意、分支、常驻问答(两路并行) ----
+    suspend fun prep(): CallPlan? = coroutineScope {
+        val req = PhoneScript.requiredFor(scene, task)
+        var extra = ""
+        if (req.isNotEmpty()) extra += "\n\n必写清单（每条都要写一条 faq，id 必须原样使用）：\n" + req.joinToString("\n") { "- " + it.id + "：对方" + it.ask }
+        if (emergency) extra += "\n\n" + PhoneScript.EMERG_RULE
+        val faqJob = async { runCatching { chat(PhoneScript.FAQ_SYS + persona, "任务：$task$extra", prepEffort) }.getOrNull() }
+        val main = runCatching { chat(PhoneScript.PREP_SYS + persona, "任务：$task" + (if (emergency) "\n\n" + PhoneScript.EMERG_RULE else ""), prepEffort) }
+            .onFailure { log("prep failed: ${it.message}") }.getOrNull()
+        val faqText = faqJob.await()
+        val j = parseJson(main) ?: run { log("prep: no JSON"); return@coroutineScope null }
+        val fj = parseJson(faqText) ?: JsonObject(emptyMap())
+        val faq = lines(fj["faq"], faq = true).toMutableList()
+        val have = faq.map { it.id }.toSet()
+        for (r in req) if (r.id !in have) {
+            faq += PlanLine(r.id, "对方" + r.ask,
+                if (emergency) "这个我不清楚，机主就在现场，请直接回拨这个号码找他。" else "这个我还真不清楚，我问下${owner}再给您回电话。", faq = true)
+        }
+        var branches = lines(j["branches"], faq = false)
+        if (emergency) {
+            branches = branches.filterNot { Regex("guid|instruct|advice|指导").containsMatchIn(it.id + it.whenText) }.map { it.copy(end = false) }
+        }
+        var faqFinal = faq.map { if (emergency) it.copy(end = false) else it }
+        var opening = PhoneScript.tidy(str(j["opening"]))
+        var purpose = PhoneScript.tidy(str(j["purpose"]))
+        purpose = Regex("家（([^）]+)）门口").replace(purpose) { "家门口，" + it.groupValues[1] }
+        if (emergency) {
+            purpose = PhoneScript.emergVoice(purpose, "", owner)
+            branches = branches.map { it.copy(say = PhoneScript.emergVoice(it.say, it.whenText, owner)) }
+            faqFinal = faqFinal.map { it.copy(say = PhoneScript.emergVoice(it.say, it.whenText, owner)) }
+        }
+        val am = PhoneScript.addrIn(task)
+        if (emergency && am.isNotEmpty() && !purpose.contains(am.takeLast(6))) purpose = purpose.trimEnd('。') + "。地址是$am。"
+        purpose = PhoneScript.dedupeName(purpose, owner)
+        purpose = Regex("[^。]*不念省市[^。]*[。，]?").replace(purpose, "").replace("在在", "在").replace("是是", "是")
+        val clean: (PlanLine) -> PlanLine = { it.copy(say = PhoneScript.dedupeName(PhoneScript.secretary(PhoneScript.tidy(it.say)), owner)) }
+        branches = branches.map(clean)
+        faqFinal = faqFinal.map(clean)
+        var cl = PhoneScript.callLines(card, emergency).map { it.copy(say = PhoneScript.secretary(PhoneScript.withOwner(it.say, owner))) }
+        if (emergency) cl = cl.map { it.copy(say = PhoneScript.emergVoice(it.say, it.whenText, owner)) }
+        val facts = (fj["facts"] as? JsonObject)?.mapValues { (_, v) -> (v as? JsonPrimitive)?.contentOrNull ?: v.toString() }.orEmpty()
+        if (opening.isBlank()) opening = if (emergency) "您好。" else "喂，您好。"
+        val p = CallPlan(opening, purpose, uniq(branches), uniq(faqFinal + cl), facts, ack, fillQ, fillS, scene, emergency)
+        plan = p
+        this@CallPlanner.branches = p.branches
+        log("prep ok scene=$scene emergency=$emergency branches=${p.branches.size} faq=${p.faq.size}")
+        p
+    }
+
+    // ---- 每轮之后,后台预测下一轮分支 ----
+    suspend fun next(): List<PlanLine>? {
+        val p = plan ?: return null
+        val fq = p.faq.joinToString("\n") { "- " + it.whenText }
+        val em = if (p.emergency) "\n\n" + PhoneScript.EMERG_RULE else ""
+        val text = runCatching {
+            chat(PhoneScript.NEXT_SYS + persona + em, "任务：$task" + (if (fq.isNotEmpty()) "\n\n常驻问答（已覆盖）：\n$fq" else "") +
+                "\n\n通话记录：\n" + transcriptText(transcript.toList()), baseEffort)
+        }.getOrNull()
+        val j = parseJson(text) ?: return null
+        var b = lines(j["branches"], faq = false)
+        if (b.isEmpty()) return null
+        b = b.map { it.copy(say = PhoneScript.dedupeName(PhoneScript.secretary(PhoneScript.tidy(it.say)), owner)) }
+        if (p.emergency) b = b.map { it.copy(say = PhoneScript.emergVoice(it.say, it.whenText, owner), end = false) }
+        branches = uniq(b)
+        return branches
+    }
+
+    // ---- 对方说完一句 ----
+    suspend fun turn(heard: String): TurnDecision = coroutineScope {
+        val p = plan
+        val tr = transcript.toList()
+        val lastUs = tr.lastOrNull { it.us }?.text.orEmpty()
+        val decide = jev
+        if (p == null) { stage = "talk"; return@coroutineScope live(heard, null) }
+        if (decide == null) {
+            // 没配 Jev:开场后对方第一次应声(不是说打错)就直接念来意,其余都现想
+            val first = stage == "opening"
+            stage = "talk"
+            return@coroutineScope if (first && !WRONG_PARTY.containsMatchIn(heard)) TurnDecision.Say(post(p.purpose, heard, live = false), null, "script", "purpose", false, false, null)
+            else live(heard, null)
+        }
+        if (stage == "opening") {
+            stage = "talk"
+            val r = runCatching { decide(mapOf("我方刚说" to lastUs, "对方回答" to heard), PhoneScript.OPENING_INTRO, PhoneScript.OPENING_CRITERIA) }
+                .onFailure { log("jev opening failed: ${it.message}") }.getOrNull()
+            return@coroutineScope if (r != null && r.first == "right" && r.second >= threshold) {
+                TurnDecision.Say(post(p.purpose, heard, live = false), null, "script", "purpose", false, false, r.second)
+            } else live(heard, null)
+        }
+        val lastQ = Regex("[？?吗么呢]$").containsMatchIn(lastUs.trim())
+        if (PhoneScript.BACKCHANNEL.matches(heard.trim()) && (!lastQ || prevHold)) {
+            prevHold = false
+            return@coroutineScope TurnDecision.Quiet
+        }
+        val all = branches + p.faq
+        val crit = LinkedHashMap<String, String>()
+        val byId = HashMap<String, PlanLine>()
+        for (b in all) {
+            if (b.whenText.isBlank()) continue
+            var id = b.id.replace(Regex("[^A-Za-z0-9_]"), "_").take(40).ifEmpty { "b" }
+            while (id in crit) id += "_"
+            crit[id] = b.whenText; byId[id] = b
+        }
+        crit["other"] = PhoneScript.OTHER_CRITERION
+        val state = mapOf("任务" to task, "最近对话" to transcriptText(tr.takeLast(6)), "对方刚说" to heard)
+        val parts = heard.trim().split(Regex("[\\s，。,.！!；;]+")).filter { it.isNotEmpty() }
+        val tail = if (parts.size > 1 && Regex("[？?吗么嘛呢]$|几|什么|哪|多少|怎么|要不要|有没有").containsMatchIn(parts.last())) parts.last() else ""
+        val tailJob = if (tail.isNotEmpty()) async { runCatching { decide(state + ("对方刚说" to tail), PhoneScript.TURN_INTRO, crit) }.getOrNull() } else null
+        val r = runCatching { decide(state, PhoneScript.TURN_INTRO, crit) }.onFailure { log("jev failed: ${it.message}") }.getOrNull()
+        val ok = { x: Pair<String, Double>? -> x != null && x.first != "other" && x.second >= threshold }
+        var pick: PlanLine? = if (ok(r)) byId[r!!.first] else null
+        var prob = r?.second
+        var usedTail = false
+        val leadOk = tail.isNotEmpty() && Regex("好了|订好|留好|定好|预定|安排好|没问题|可以的").containsMatchIn(parts.dropLast(1).joinToString(""))
+        if (tailJob != null) {
+            val r2 = tailJob.await()
+            if (pick == null && ok(r2)) { pick = byId[r2!!.first]; prob = r2.second; usedTail = pick != null }
+        }
+        log("jev choice=${r?.first} p=${r?.second} pick=${pick?.id} tail=$tail")
+        val ackNow = if (pick != null && leadOk && pick.faq) ack else null
+        if (pick != null && pick.repeat) {
+            val skip = kitTexts + ack + "嗯，好的。"
+            val prev = tr.filter { it.us && it.text.isNotEmpty() && it.text !in skip }.map { it.text }
+            pick = pick.copy(say = prev.lastOrNull().orEmpty())
+        }
+        val unknown = { x: String -> Regex("不清楚|确认一下|问下|问一下|回拨|回复您|回电话").containsMatchIn(x) }
+        val multi = heard.split(Regex("[，,。？?！!、；;\\s]+|还有|和")).count { it.isNotEmpty() } > 1
+        val offer = Regex("\\d|[一二三四五六七八九十两半]点|今天|明天|后天|周[一二三四五六日天]|星期|号").containsMatchIn(heard)
+        var reason: String? = null
+        if (pick != null && !pick.repeat && pick.faq && unknown(pick.say) && (multi || offer || p.emergency)) {
+            reason = "预写答案是「不清楚」，但这句话里有别的内容"; pick = null
+        }
+        if (p.emergency && Regex("让|先|不要|别|用|保持|按压|躺|坐|捂|开门|关|离开|下楼|接一下|接车").containsMatchIn(heard) && pick?.repeat != true) {
+            reason = "紧急电话里对方在指导或安排，要现想复述"; pick = null
+        }
+        prevHold = pick?.hold == true
+        if (pick == null) return@coroutineScope live(heard, reason)
+        if (pick.say.isBlank()) return@coroutineScope TurnDecision.Quiet
+        TurnDecision.Say(post(pick.say, heard, live = false), ackNow, if (pick.faq) "faq" else "branch", pick.id,
+            end = pick.end && !usedTail && tail.isEmpty() && !pick.faq, hold = pick.hold, probability = prob)
+    }
+
+    private fun live(heard: String, reason: String?): TurnDecision.Live {
+        prevHold = false
+        val q = PhoneScript.QUESTION_LIVE.containsMatchIn(heard)
+        val effort = if (emergency || reason != null) "medium" else baseEffort
+        return TurnDecision.Live(if (q) fillQ else fillS, effort, reason)
+    }
+
+    /** 选播或现想得到的一句话,播之前的统一处理(测试页 do_turn 末尾那段)。 */
+    fun post(say0: String, heard: String, live: Boolean): String {
+        var say = say0
+        if (say.isBlank()) return say
+        val head = task.split("机主资料")[0]
+        val am = PhoneScript.addrIn(task)
+        val fl = Regex("(\\d+)楼").findAll(am).map { it.groupValues[1] }.toList().ifEmpty { Regex("(\\d+)楼").findAll(head).map { it.groupValues[1] }.toList() }
+        val asksAddr = Regex("地点|地址|在哪|哪里|哪儿|什么位置|几栋|几幢").containsMatchIn(heard) && !Regex("人在哪|跑.*哪|往哪|你们现在在哪").containsMatchIn(heard)
+        val floorQ = Regex("几楼|楼层|几层").containsMatchIn(heard)
+        if (emergency && am.isNotEmpty() && asksAddr && !say.contains(am.takeLast(6))) {
+            val rest = Regex("^(?:地点|地址)?(?:是|在)").replaceFirst(Regex("^(?:地点|地址)(?:是|在)[^。]*。?").replaceFirst(say, ""), "")
+            say = "在$am" + (if (rest.isNotEmpty()) "，$rest" else "。")
+        }
+        if (emergency && asksAddr && am.isNotEmpty()) Unit
+        else if (emergency && fl.isNotEmpty() && floorQ && Regex("楼层[^。，]*不清楚").containsMatchIn(say)) {
+            say = Regex("[，,]?(?:具体)?楼层[^，。]*不清楚[，,]?(?:请(?:直接)?回拨这个号码找他。?)?").replace(say, "").trimEnd('，', ',')
+            say = if (say.isNotEmpty()) say.trimEnd('。') + "，" + fl.last() + "楼。" else "在" + fl.last() + "楼。"
+        } else if (emergency && fl.isNotEmpty() && floorQ && !Regex("^在?" + fl.last() + "楼").containsMatchIn(say) && say.contains(fl.last() + "楼")) {
+            say = "在" + fl.last() + "楼。"
+        } else if (emergency && fl.isNotEmpty() && floorQ && !Regex("\\d+楼|[一二三四五六七八九十]+楼").containsMatchIn(say)) {
+            say = "在" + fl.last() + "楼。" + Regex("(?:具体)?(?:楼栋)?楼层(?:和|、)?|几楼(?:和|、)?|我都不清楚").replace(say) { if (it.value.contains("都")) "我不清楚" else "" }
+        }
+        if (!emergency && Regex("问下|问一下|不清楚").containsMatchIn(say)) {
+            PhoneScript.timeOk(head, heard)?.let { h ->
+                say = if (Regex("师傅|上门|过去").containsMatchIn(heard)) "可以的，${h}点家里有人，麻烦师傅啦。" else "可以的，${h}点没问题。"
+            }
+        }
+        if (emergency && am.isNotEmpty() && say.contains(am.takeLast(6))) {
+            say = Regex("[，。]?(?:具体)?(?:几栋几楼|几栋|几楼|楼层|楼栋)(?:和|、)?(?:楼层|楼栋)?[^，。]*不清楚[^。]*。?").replace(say, "。").trimEnd('，')
+        }
+        if (emergency) say = PhoneScript.emergVoice(say, heard, owner)
+        say = PhoneScript.dedupeName(PhoneScript.secretary(say, heard), owner)
+        say = Regex("家（([^）]+)）门口").replace(say) { "家门口，" + it.groupValues[1] }
+        say = say.replace("在在", "在").replace("是是", "是")
+        say = Regex("。[。，,]+").replace(Regex("是手机(?=1\\d{10})").replace(say, "是"), "。")
+        return say
+    }
+
+    fun heard(text: String) { transcript += Said(false, text) }
+    fun said(text: String) { if (text.isNotBlank()) transcript += Said(true, text) }
+
+    companion object {
+        private val WRONG_PARTY = Regex("打错|不是|没有这|哪位找|你找谁|wrong number", RegexOption.IGNORE_CASE)
+
+        fun transcriptText(tr: List<Said>): String = tr.joinToString("\n") { (if (it.us) "我方" else "对方") + "：" + it.text }
+
+        fun parseJson(text: String?): JsonObject? {
+            if (text.isNullOrBlank()) return null
+            val m = Regex("\\{.*\\}", RegexOption.DOT_MATCHES_ALL).find(text) ?: return null
+            return runCatching { Json.parseToJsonElement(m.value) as? JsonObject }.getOrNull()
+        }
+
+        private fun str(e: kotlinx.serialization.json.JsonElement?): String = (e as? JsonPrimitive)?.contentOrNull.orEmpty()
+
+        private fun lines(e: kotlinx.serialization.json.JsonElement?, faq: Boolean): List<PlanLine> =
+            (e as? JsonArray).orEmpty().mapNotNull { x ->
+                val o = x as? JsonObject ?: return@mapNotNull null
+                val say = str(o["say"])
+                PlanLine(str(o["id"]).ifBlank { "b" }, str(o["when"]).ifBlank { str(o["q"]) }, say,
+                    end = (o["end"] as? JsonPrimitive)?.booleanOrNull == true, faq = faq)
+            }
+
+        private fun uniq(l: List<PlanLine>): List<PlanLine> {
+            val seen = HashSet<String>()
+            return l.map { b ->
+                var id = b.id.replace(Regex("[^A-Za-z0-9_]"), "_").take(40).ifEmpty { "b" }
+                while (!seen.add(id)) id += "_"
+                b.copy(id = id)
+            }
+        }
+    }
+}
