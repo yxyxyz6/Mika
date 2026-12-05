@@ -288,7 +288,7 @@ branches 写 6-8 条，预测对方听完来意后最可能的回应，例如：
         x = Regex("(?:$n|机主|他|家里人)?的?(AI)?(?:电话|语音|手机)?(?:助手|助理|秘书)").replace(x) { "\u0001" + it.groupValues[1] + "秘书" }
         x = Regex("替(?:$n|他|机主)").replace(x, "替家里人")
         x = Regex("机主(?!资料)").replace(x, "家里人")
-        x = Regex("${n}家").replace(x, "我们家")
+        x = Regex(n + "家").replace(x, "我们家")
         x = Regex("(?<=[，。！])他(?=在楼上|在家|在现场|在旁边|不敢)").replace(x, "家里人")
         x = Regex("$n(?=就在|在楼上|在家|在现场|在旁边)").replace(x, "家里人")
         x = Regex("(?:找|问|联系)$n").replace(x) { it.value.dropLast(name.length) + "他" }

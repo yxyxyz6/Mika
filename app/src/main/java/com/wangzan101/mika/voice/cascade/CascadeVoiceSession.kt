@@ -79,6 +79,11 @@ class CascadeVoiceSession internal constructor(
     minFloor: Float? = null,
     /** Mika Dev:回声尾巴过后再多这么久只认更响、更长的声音(防回声误判成对方开口),不再完全不听。 */
     private val strictTailMs: Long = 0L,
+    /**
+     * 诊断日志(标签、内容)。默认不记:单元测试在 JVM 上跑,android.util.Log 没有实现,一调就抛异常;
+     * 真机由 [CascadeEngine] 接到 logcat。
+     */
+    private val log: (tag: String, message: String) -> Unit = { _, _ -> },
 ) : CallRealtimeSession {
     /** Synthesized speech: 16-bit mono PCM at [sampleRate]. */
     class PcmAudioOut(val pcm: ByteArray, val sampleRate: Int)
@@ -144,7 +149,7 @@ class CascadeVoiceSession internal constructor(
         if (plan != null) scope.launch {
             val p = runCatching { plan.await() }.getOrNull() ?: return@launch
             p.texts().forEach(::prefetchSpeech)
-            android.util.Log.i("MikaPersona", "prefetched ${p.texts().size} planned lines")
+            log("MikaPersona", "prefetched ${p.texts().size} planned lines")
             val better = p.altPurpose
             if (planner != null && better.isNotBlank() && better != p.purpose) {
                 prefetchSpeech(better)
@@ -167,11 +172,11 @@ class CascadeVoiceSession internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            android.util.Log.w("MikaPersona", "planner turn failed: ${e.message}")
+            log("MikaPersona", "planner turn failed: ${e.message}")
             // 垫一句(已预合成)再现想,不让对方干等
             TurnDecision.Live(p.fillerFor(text), "low", "planner failed")
         }
-        android.util.Log.i("MikaPersona", "turn: ${decision::class.simpleName} ${(decision as? TurnDecision.Say)?.id.orEmpty()}")
+        log("MikaPersona", "turn: ${decision::class.simpleName} ${(decision as? TurnDecision.Say)?.id.orEmpty()}")
         when (decision) {
             is TurnDecision.Quiet -> brain.heard(text)
             is TurnDecision.Say -> {
@@ -182,7 +187,7 @@ class CascadeVoiceSession internal constructor(
                 val said = listOfNotNull(ack, decision.say).joinToString("")
                 brain.remember(said)
                 p.said(said)
-                if (decision.end) android.util.Log.i("MikaPersona", "planned line ends the call: ${decision.id}")
+                if (decision.end) log("MikaPersona", "planned line ends the call: ${decision.id}")
             }
             is TurnDecision.Live -> {
                 if (decision.filler.isNotBlank()) ctx.say(decision.filler + "\n")
@@ -247,7 +252,7 @@ class CascadeVoiceSession internal constructor(
             val now = clock()
             levelMax = maxOf(levelMax, Pcm16.level(samples))
             if (now - levelLogAt >= 1_000L) {
-                android.util.Log.i("MikaCascade", "in level max=${levelMax} floor=${detector.floor} audible=$audible inSpeech=${detector.inSpeech}")
+                log("MikaCascade", "in level max=${levelMax} floor=${detector.floor} audible=$audible inSpeech=${detector.inSpeech}")
                 levelLogAt = now
                 levelMax = 0f
             }
@@ -346,7 +351,7 @@ class CascadeVoiceSession internal constructor(
     private var utteranceAt = 0L
     private fun startUtterance(preroll: ShortArray) {
         utteranceAt = clock()
-        android.util.Log.i("MikaCascade", "utterance start floor=${detector.floor}")
+        log("MikaCascade", "utterance start floor=${detector.floor}")
         interrupt(byUser = true)
         emit(VolcRealtimeEvent.UserSpeaking)
         val feed = FeedRecorder()
@@ -394,7 +399,7 @@ class CascadeVoiceSession internal constructor(
             detector.reset()
             session?.cancel()
         } else {
-            android.util.Log.i("MikaCascade", "utterance end after ${clock() - utteranceAt}ms floor=${detector.floor}")
+            log("MikaCascade", "utterance end after ${clock() - utteranceAt}ms floor=${detector.floor}")
             session?.release()
             emit(VolcRealtimeEvent.UserSpeechEnded)
         }
@@ -427,7 +432,7 @@ class CascadeVoiceSession internal constructor(
                 return fatal(result.error)
             }
             is Heard.Text -> {
-                android.util.Log.i("MikaCascade", "heard ${clock() - utteranceAt}ms after start, current=$current, text=${result.text.take(40)}")
+                log("MikaCascade", "heard ${clock() - utteranceAt}ms after start, current=$current, text=${result.text.take(40)}")
                 failures.set(0)
                 val text = listOf(held, result.text).filter { it.isNotBlank() }.joinToString(" ")
                 when {
@@ -549,7 +554,7 @@ class CascadeVoiceSession internal constructor(
             override suspend fun say(delta: String) {
                 if (firstText && delta.isNotBlank()) {
                     firstText = false
-                    android.util.Log.i("MikaCascade", "llm first text +${clock() - replyT0}ms")
+                    log("MikaCascade", "llm first text +${clock() - replyT0}ms")
                 }
                 splitter.push(delta).forEach { pieces.send(it) }
             }
@@ -584,7 +589,7 @@ class CascadeVoiceSession internal constructor(
             val ttsT0 = clock()
             val audio = try {
                 (cachedSpeech(piece) ?: speak(ttsText(piece))).also {
-                    android.util.Log.i("MikaCascade", "tts ${piece.length} chars ${clock() - ttsT0}ms: ${piece.take(20)}")
+                    log("MikaCascade", "tts ${piece.length} chars ${clock() - ttsT0}ms: ${piece.take(20)}")
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -596,7 +601,7 @@ class CascadeVoiceSession internal constructor(
             val pcm = toOutput(audio)
             if (pcm.isEmpty()) continue
             if (!started) {
-                android.util.Log.i("MikaCascade", "reply audio starts ${clock() - utteranceAt}ms after last utterance start")
+                log("MikaCascade", "reply audio starts ${clock() - utteranceAt}ms after last utterance start")
                 started = true
                 emit(VolcRealtimeEvent.AssistantAudioStarted)
             }

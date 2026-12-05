@@ -139,6 +139,7 @@ class CascadeEngine(private val context: Context, private val environment: Voice
             // 底噪下限压到 2e-5，电话下行底噪（约 3e-5）才跟得上
             relativeKeep = if (use == CallUse.Phone) PHONE_RELATIVE_KEEP else 0f,
             minFloor = if (use == CallUse.Phone) PHONE_MIN_FLOOR else null,
+            log = { tag, message -> Log.i(tag, message) },
             meter = meter,
         )
     }
