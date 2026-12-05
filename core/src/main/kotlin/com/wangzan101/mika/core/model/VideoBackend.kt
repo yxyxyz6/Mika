@@ -39,7 +39,7 @@ interface VideoBackend {
 
 /** 已接入的视频生成协议。 */
 object VideoBackends {
-    val all: List<VideoBackend> = listOf(ArkSeedance)
+    val all: List<VideoBackend> = listOf(ArkSeedance, OpenAiVideos)
 
     fun of(id: String?): VideoBackend? = all.firstOrNull { it.id == id }
 
